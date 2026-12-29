@@ -17,7 +17,7 @@ else
     [ -e /etc/apk/arch.cascadia ] || cp /etc/apk/arch /etc/apk/arch.cascadia
     cp /usr/share/apk/keys/armv7/* /etc/apk/keys/
     printf 'armv7\narmhf\n' > /etc/apk/arch
-    P="webkit2gtk-4.1 gst-plugins-base gst-plugins-good gst-plugins-good-gtk gst-plugins-bad gst-libav libturbojpeg tailscale
+    P="webkit2gtk-4.1 gst-plugins-base gst-plugins-good gst-plugins-good-gtk gst-plugins-bad gst-libav libturbojpeg tailscale python3
        icu-data-full font-inter adwaita-icon-theme ca-certificates"
     # apk meldet auch Kleinigkeiten an fremden Paketen als Fehler; es zählt, ob unsere da sind.
     # Cascadias eigene Pakete (labwc, SuperTux) gibt es nur als armhf, und sie verlangen dessen musl
@@ -30,6 +30,11 @@ else
         mv /etc/apk/arch.cascadia /etc/apk/arch
         echo "Pakete liessen sich nicht laden (WLAN verbunden?). Cascadias Desktop ist unverändert." >&2; exit 1; }
     install -m 755 kiesel /usr/local/bin/kiesel.neu && mv /usr/local/bin/kiesel.neu /usr/local/bin/kiesel
+    # Auslagerung für grosse Webseiten, eingeschaltet in autostart.
+    mkdir -p /usr/local/lib/kiesel; install -m 644 zram/*.ko /usr/local/lib/kiesel/
+    # Runde Ecken im Browser, siehe rund.py. Laufende Programme behalten die alte Datei.
+    W=$(readlink -f /usr/lib/libwebkit2gtk-4.1.so.0)
+    python3 rund.py "$W" "$W.neu" && chmod 755 "$W.neu" && mv "$W.neu" "$W" || echo "Runde Ecken bleiben teils grau." >&2
     # Firmware des Video-Bausteins, nur wenn sie jemand aus seinem eigenen iOS geholt hat (siehe README).
     [ ! -e vxd390.fw ] || { mkdir -p /lib/firmware; install -m 644 vxd390.fw /lib/firmware/vxd390.fw; }
     # Kurz Home = Startbildschirm kennt erst Cascadias neuere Tastensteuerung.

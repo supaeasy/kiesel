@@ -83,7 +83,11 @@ impl Browser {
             .base_cache_directory(dir.join("cache").to_string_lossy())
             .build();
         let mut mem = MemoryPressureSettings::new();
-        mem.set_memory_limit(260); // MB je Webprozess, bei 512 MB im ganzen Gerät
+        // MB je Webprozess, samt ausgelagertem Speicher (siehe ipad/autostart). Ab 240 MB räumt WebKit auf, ab 320 MB gründlich.
+        // Zu knapp ist teuer: Dann wirft es alle paar Sekunden Bilder und übersetztes JavaScript weg und beginnt von vorn.
+        mem.set_memory_limit(400);
+        mem.set_strict_threshold(0.8);
+        mem.set_conservative_threshold(0.6);
         let ctx = WebContext::builder().website_data_manager(&data).memory_pressure_settings(&mem).build();
         ctx.set_cache_model(CacheModel::DocumentBrowser);
         ctx.set_preferred_languages(&["de-DE", "de", "en"]);

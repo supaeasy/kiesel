@@ -62,7 +62,9 @@ Der erste SSH-Zugriff auf iOS 8.4.1 dauert rund zwei Minuten (Schlüssel entsteh
 - Das WLAN des iPads schafft rund 30 Mbit/s. Filme darüber (unverkleinerte Blu-ray-Kopien) halten immer wieder zum Nachladen an.
 - In MPEG-TS-Dateien springt GStreamer ungenau, „Weiterschauen“ landet dort oft an der falschen Stelle.
 - Bleibt `flash --kdfu` bei „sending kloader“ stehen, mit `IOS_HOST=<WLAN-Adresse des iPads>` davor wiederholen.
-- 512 MB RAM: nur der sichtbare Tab lebt, grosse Seiten können abbrechen.
+- 512 MB RAM: nur der sichtbare Tab lebt, grosse Seiten können abbrechen. `ipad/autostart` lagert in gepackten Arbeitsspeicher aus (zram).
+  Die Module in `ipad/zram/` passen nur zum Kernel aus `ipad/nand/`; bei einem neuen Kernel `ipad/zram/bau.sh` laufen lassen. Ohne sie läuft alles, aber grosse Seiten stocken.
+- Runde Ecken: `ipad/rund.py` ändert drei Zahlen in WebKits Bibliothek, sonst malt der Grafiktreiber solche Flächen grau. Nach `apk upgrade` `install.sh` wiederholen.
 - Der Browser läuft als root und ohne Sandbox. Kein E-Banking und keine wichtigen Konten auf diesem Gerät.
 - Kein Netflix oder anderes DRM, keine Downloads, keine Lesezeichen.
 - Macht der Grafikchip auf einer Seite Fehler: `KIESEL_GPU=0` vor `kiesel` in `/etc/xdg/labwc/autostart` setzen. WebGL ist aus.
@@ -73,11 +75,12 @@ Der erste SSH-Zugriff auf iOS 8.4.1 dauert rund zwei Minuten (Schlüssel entsteh
 In Alpine 3.24 (x86_64): `cargo test`, `sh tests/gui.sh PROGRAMM ORDNER web` (oder `plex`), `sh ipad/build.sh`.
 Der Video-Treiber hat ein eigenes Prüfprogramm: `sh vxd/bau.sh`, Einzelheiten in `vxd/NOTIZEN.md`.
 Bauumgebung unter WSL ohne Root-Rechte: `SRC=<dieser Ordner> ipad/alpine.sh "cd /src; sh ipad/build.sh"` (Alpine-Minirootfs nach `~/kiesel-dev/root` entpacken).
-Film-Messung auf dem iPad: `tests/film_ipad.py`.
+Messen auf dem iPad: Filme `tests/film_ipad.py`, Webseiten `tests/browser_ipad.py`.
 
 ## Herkunft
 
 - `ipad/p105-keys.c`, `ipad/nand/cascadia*.patch`, `kernel.config`: aus oder für Project Cascadia (GPL-2.0).
+- `ipad/zram/*.ko`: aus Linux 6.12 gebaut (GPL-2.0).
 - `ipad/nand/usbmuxd.patch`: für [usbmuxd](https://github.com/libimobiledevice/usbmuxd), Commit 79c8b38 (GPL).
 - `vxd/vlc.in`: Tabelle aus Intels psb_video (MIT).
 - Nicht enthalten: Apples Firmware (`vxd390.fw`, Startdateien) und Sicherungen mit Zugangsdaten.

@@ -6,3 +6,4 @@ ipad/kiesel binary
 ipad/p105-keys binary
 vxd/vxd binary
 *.patch -text
+*.ko binary

@@ -20,7 +20,7 @@ const DOMAINS: &[&str] = &[
     "bluekai.com", "krxd.net", "exelator.com", "agkn.com", "rlcdn.com", "crwdcntrl.net", "tapad.com", "id5-sync.com", "liadm.com", "zeotap.com",
     "permutive.com", "newrelic.com", "nr-data.net", "clarity.ms", "mouseflow.com", "fullstory.com", "segment.io", "mixpanel.com", "amplitude.com",
     "branch.io", "appsflyer.com", "adjust.com", "parsely.com", "optimizely.com", "vwo.com", "kameleoon.eu", "etracker.com", "etracker.de", "econda-monitor.de",
-    "webtrekk.net", "wt-safetag.com", "mapp.com", "matomo.cloud", "connect.facebook.net", "ads-twitter.com", "analytics.tiktok.com", "bat.bing.com", "snap.licdn.com",
+    "webtrekk.net", "wt-safetag.com", "mapp.com", "matomo.cloud", "connect.facebook.net", "ads-twitter.com", "analytics.tiktok.com", "h-cdn.com", "bat.bing.com", "snap.licdn.com",
 ];
 
 /// Regeln in WebKits Format.
