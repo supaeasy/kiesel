@@ -64,6 +64,7 @@ Der erste SSH-Zugriff auf iOS 8.4.1 dauert rund zwei Minuten (Schlüssel entsteh
 - Bleibt `flash --kdfu` bei „sending kloader“ stehen, mit `IOS_HOST=<WLAN-Adresse des iPads>` davor wiederholen.
 - 512 MB RAM: nur der sichtbare Tab lebt, grosse Seiten können abbrechen. `ipad/autostart` lagert in gepackten Arbeitsspeicher aus (zram).
   Die Module in `ipad/zram/` passen nur zum Kernel aus `ipad/nand/`; bei einem neuen Kernel `ipad/zram/bau.sh` laufen lassen. Ohne sie läuft alles, aber grosse Seiten stocken.
+  Ist die Auslagerung zu drei Vierteln voll, beendet Kiesel die Seite („Diese Seite war zu gross“), statt das iPad hängen zu lassen.
 - Runde Ecken: `ipad/rund.py` ändert drei Zahlen in WebKits Bibliothek, sonst malt der Grafiktreiber solche Flächen grau. Nach `apk upgrade` `install.sh` wiederholen.
 - Der Browser läuft als root und ohne Sandbox. Kein E-Banking und keine wichtigen Konten auf diesem Gerät.
 - Kein Netflix oder anderes DRM, keine Downloads, keine Lesezeichen.

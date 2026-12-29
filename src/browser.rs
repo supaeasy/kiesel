@@ -26,6 +26,19 @@ const FIELDS: &str = "(()=>{let t=0;const k=e=>{if(!e||!e.tagName)return'';if(e.
     addEventListener('focusout',()=>setTimeout(()=>{if(!k(document.activeElement))s('')},50),true);\
     addEventListener('click',e=>{const v=k(e.composedPath()[0]);if(v)s(v)},true)})()";
 
+/// Bilder, die eine Seite nur aus Gewohnheit zur eigenen Grafikebene macht (`translateZ(0)`), wieder flach zeichnen:
+/// Jede Ebene behält ihr ganzes Bild im Grafikspeicher, auch weit ausserhalb des Bildschirms. Hermes füllte so mit seinen Covern das iPad.
+const FLAT: &str = "(()=>{let q=[];const same=t=>{try{return new DOMMatrix(t).isIdentity}catch{return false}};\
+    const go=()=>{const l=q;q=[];l.map(i=>[i,getComputedStyle(i)]).filter(([,s])=>(s.transform!='none'||s.backfaceVisibility=='hidden'||s.willChange!='auto')&&(s.transform=='none'||same(s.transform)))\
+    .forEach(([i])=>{i.style.transform='none';i.style.backfaceVisibility='visible';i.style.willChange='auto'})};\
+    document.addEventListener('load',e=>{if(e.target.tagName=='IMG'&&q.push(e.target)==1)requestAnimationFrame(go)},true)})()";
+
+/// Ist die Auslagerung zu drei Vierteln voll? Dann kommt das iPad bald kaum noch voran (`/proc/meminfo`).
+fn full(meminfo: &str) -> bool {
+    let kb = |name: &str| meminfo.lines().find_map(|l| l.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+    kb("SwapFree:") * 4 < kb("SwapTotal:")
+}
+
 pub struct Browser {
     pub root: gtk::Box,
     bar: gtk::Box,
@@ -83,9 +96,9 @@ impl Browser {
             .base_cache_directory(dir.join("cache").to_string_lossy())
             .build();
         let mut mem = MemoryPressureSettings::new();
-        // MB je Webprozess, samt ausgelagertem Speicher (siehe ipad/autostart). Ab 240 MB räumt WebKit auf, ab 320 MB gründlich.
+        // MB je Webprozess, ohne ausgelagerten Speicher (den zählt WebKit nicht, siehe full()). Ab 180 MB räumt es auf, ab 240 MB gründlich.
         // Zu knapp ist teuer: Dann wirft es alle paar Sekunden Bilder und übersetztes JavaScript weg und beginnt von vorn.
-        mem.set_memory_limit(400);
+        mem.set_memory_limit(300);
         mem.set_strict_threshold(0.8);
         mem.set_conservative_threshold(0.6);
         let ctx = WebContext::builder().website_data_manager(&data).memory_pressure_settings(&mem).build();
@@ -163,6 +176,14 @@ impl Browser {
             // Erst nach dem Tipp selbst, sonst hebt der die Auswahl wieder auf.
             glib::idle_add_local_once(glib::clone!(@weak e => move || e.select_region(0, -1)));
             glib::Propagation::Proceed
+        }));
+        // Lieber die eine Seite beenden als das ganze iPad zum Stehen bringen.
+        glib::timeout_add_seconds_local(3, glib::clone!(@weak b => @default-return glib::ControlFlow::Break, move || {
+            if full(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default()) {
+                eprintln!("Speicher fast voll, Seite beendet");
+                b.with(|v| v.terminate_web_process());
+            }
+            glib::ControlFlow::Continue
         }));
         b.sync();
         b
@@ -312,7 +333,9 @@ impl Browser {
         }
         if let Some(m) = v.user_content_manager() {
             crate::block::apply(&m);
-            m.add_script(&UserScript::new(FIELDS, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+            for js in [FIELDS, FLAT] {
+                m.add_script(&UserScript::new(js, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, &[], &[]));
+            }
             m.connect_script_message_received(Some("kiesel"), glib::clone!(@weak self as b => move |_, r| {
                 let kind = r.js_value().map(|v| v.to_string()).unwrap_or_default();
                 if let Some(f) = b.field.borrow().as_ref() { f(&kind) };
@@ -435,7 +458,13 @@ fn press(v: &WebView, key: gtk::gdk::keys::Key, code: u16) {
 
 #[cfg(test)]
 mod tests {
-    use super::{host, to_url};
+    use super::{full, host, to_url};
+    #[test]
+    fn swap() {
+        assert!(!full("MemTotal: 469000 kB\nSwapTotal:       393212 kB\nSwapFree:        99000 kB\n"));
+        assert!(full("SwapTotal:       393212 kB\nSwapFree:           96 kB\n"));
+        assert!(!full("SwapTotal:       0 kB\nSwapFree:       0 kB\n")); // ohne Auslagerung
+    }
     #[test]
     fn hosts() {
         assert_eq!([host("https://www.srf.ch/news?x"), host("http://192.168.1.10:8123/a"), host("about:blank")], ["srf.ch", "192.168.1.10:8123", "about:blank"]);

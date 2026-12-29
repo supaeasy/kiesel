@@ -109,10 +109,12 @@ JS='''<!doctype html><title>js</title><p id=p>x<script>setTimeout(()=>{const t0=
 o.push(JSON.parse(JSON.stringify(a)).reduce((s,x)=>s+x.i%7,0));const d=document.createElement('div');for(let i=0;i<400;i++){const e=document.createElement('p');e.textContent=a[i].s;e.className='c'+i;d.append(e)}document.body.append(d);d.offsetHeight;d.remove()}
 document.title='JS '+Math.round(performance.now()-t0)+' ms'},1500)</script>'''
 VOLL=JS.replace('const t0','const H=window.H=[];for(let i=0;i<34;i++){const f=new Float64Array(5e5);for(let j=0;j<5e5;j++)f[j]=j%997;H.push(f)}const t0').replace('r<12','r<8').replace('JS ','VOLL ')
+# Wie die Hermes-Bibliothek: 300 Cover auf eigenen Ebenen, rollt von selbst nach unten
+VIELE=COVER.split('</style>')[0].replace('.k{','.k{')+'</style>'+''.join(KARTE%('r z',i) for i in range(300))+'''<script>let y=0;const t=setInterval(()=>{scrollTo(0,y+=250);if(y>document.body.scrollHeight)clearInterval(t)},200)</script>'''
 class S(http.server.BaseHTTPRequestHandler):
     def log_message(s,*a): pass
     def do_GET(s):
-        b,t=(JPG,'image/jpeg') if s.path.endswith('.jpg') else (COVER.encode(),'text/html') if 'cover' in s.path else (VOLL.encode(),'text/html') if 'voll' in s.path else (JS.encode(),'text/html') if 'js' in s.path else (b'','text/plain')
+        b,t=(JPG,'image/jpeg') if s.path.endswith('.jpg') else (VOLL.replace('i<34','i<150').encode(),'text/html') if 'uferlos' in s.path else (VIELE.encode(),'text/html') if 'viele' in s.path else (COVER.encode(),'text/html') if 'cover' in s.path else (VOLL.encode(),'text/html') if 'voll' in s.path else (JS.encode(),'text/html') if 'js' in s.path else (b'','text/plain')
         s.send_response(200); s.send_header('Content-Type',t); s.send_header('Content-Length',str(len(b))); s.end_headers(); s.wfile.write(b)
 threading.Thread(target=http.server.ThreadingHTTPServer(('127.0.0.1',8100),S).serve_forever,daemon=True).start()
 def web():
@@ -132,13 +134,18 @@ for url in SEITEN:
     try:
         bereit(k); time.sleep(8); w0,v0,t0=web(),vm(),jetzt(); finger([(256,610)]*2,.06)
         letzt,still,ende=w0,0,None
-        while jetzt()-t0<32:
+        while jetzt()-t0<(58 if 'viele' in url else 32):
             time.sleep(.5); w=web(); d=sum(w)-sum(letzt); letzt=w; still=still+1 if d<8 else 0
             if still>=4 and jetzt()-t0>5: ende=jetzt()-t0-2; break
         b=[x for x in B.t if x>t0+.6]
         w=web(); v=vm()
         print('%s | %s | ruhig nach %s | Seite rechnet %.1f s, Kernel %.1f s | gelesen %.0f MB, Seitenfehler %d'%(NAME,url[:40],'%.1f s'%ende if ende else '>32 s',(w[0]-w0[0])/100,(w[1]-w0[1])/100,v[0]-v0[0],v[1]-v0[1]),flush=True)
-        if 'cover' in url: shot('/tmp/cover_%s.png'%NAME)
+        M=dict((l.split(':')[0],int(l.split()[1])//1024) for l in open('/proc/meminfo')); g=0
+        for p in subprocess.run(['pidof','WebKitWebProcess'],capture_output=True,text=True).stdout.split():
+            g+=sum(int(l.split()[1]) for l in open(f'/proc/{p}/status') if l.startswith(('VmRSS','VmSwap')))//1024
+        print('    Seite belegt %d MB, Grafik und geteilt %d MB, ausgelagert %d MB, frei %d MB'%(g,M['Shmem'],M['SwapTotal']-M['SwapFree'],M['MemAvailable']),flush=True)
+        if 'viele' in url: shot('/tmp/viele_%s.png'%NAME)
+        elif 'cover' in url: shot('/tmp/cover_%s.png'%NAME)
         elif 'js' in url or 'voll' in url: print('   ',open('/root/kt/.local/share/kiesel/tabs').read().strip().split('\t')[-1],flush=True)
         else:
             miss('   rollen',lambda:finger(linie((384,850),(384,350),30)),1.2); miss('   nochmal',lambda:finger(linie((384,850),(384,350),30)),1.2); shot('/tmp/seite_%s.png'%NAME)
