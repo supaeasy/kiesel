@@ -8,8 +8,11 @@ Dieser Bau nutzt NEON und ändert, was auf einem Tablet ohne Maus und mit langsa
 - Scrollen wartet nicht auf neue Kacheln (8 ms je Bild, höchstens 300 ms Rückstand), sichtbare wechseln immer gemeinsam
 - fertige Kacheln einen Bildschirm länger behalten, höchstens 8 wartende Malaufträge
 - ein Finger ist keine Maus: kein `:hover` beim Wischen, keine künstlichen Mausbewegungen
+- Schwung wie unter iOS: Tempo aus den letzten 70 ms vor dem Loslassen (statt Mittel über 150 ms), Bremsrate 0,998 je ms (vorher doppelt so stark),
+  Ausrollen bis 15 px/s, Berühren hält sofort an, ohne dabei etwas anzutippen, Gummiband oben und unten (Feder ohne Nachschwingen, 0,45 s)
 
 Gemessen in einer Bibliothek mit vielen Covern (29.12.2026): 37 statt 1 bis 5 Bilder je Sekunde, Schatten höchstens 6 von 255 Stufen anders.
+Wurf mit 300 → 2600 px/s: rollt 1103 statt 396 px weiter (iOS-Formel: 1300).
 
 ## Bauen
 

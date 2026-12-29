@@ -193,7 +193,32 @@
      // Check to see if the hovered Element has changed.
 --- a/Source/WebCore/page/EventHandler.cpp
 +++ b/Source/WebCore/page/EventHandler.cpp
-@@ -3696,6 +3696,11 @@
+@@ -1878,8 +1878,14 @@
+ 
+ }
+ 
++bool touchCaughtScrolling();
++void touchCatchesMainThreadScrolling();
++
+ HandleUserInputEventResult EventHandler::handleMousePressEvent(const PlatformMouseEvent& platformMouseEvent)
+ {
++    if (touchCaughtScrolling())
++        return true;
++
+     Ref frame = m_frame.get();
+     RefPtr protectedView { frame->view() };
+ 
+@@ -3223,6 +3229,9 @@
+ 
+ std::pair<HandleUserInputEventResult, OptionSet<EventHandling>> EventHandler::handleWheelEvent(const PlatformWheelEvent& wheelEvent, OptionSet<WheelEventProcessingSteps> processingSteps)
+ {
++    if (wheelEvent.phase() == PlatformWheelEventPhase::Began)
++        touchCatchesMainThreadScrolling();
++
+     Ref frame = m_frame.get();
+ #if ENABLE(KINETIC_SCROLLING)
+     if (wheelEvent.isGestureStart())
+@@ -3696,6 +3705,11 @@
  
  void EventHandler::dispatchFakeMouseMoveEventSoon()
  {
@@ -302,6 +327,28 @@
  
      const char* forceCompositing = getenv("WEBKIT_FORCE_COMPOSITING_MODE");
      if (forceCompositing && !strcmp(forceCompositing, "0"))
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.cpp
+@@ -62,6 +62,10 @@
+ #include <wtf/glib/RunLoopSourcePriority.h>
+ #endif
+ 
++namespace WebCore {
++void setOverscrollColor(const Color&);
++}
++
+ namespace WebKit {
+ using namespace WebCore;
+ 
+@@ -183,6 +187,8 @@
+     Ref page { m_webPage };
+     page->updateRendering();
+     page->flushPendingEditorStateUpdate();
++    if (auto* frameView = page->localMainFrameView())
++        setOverscrollColor(frameView->documentBackgroundColor());
+ 
+     if (m_overlayCompositingLayer)
+         m_overlayCompositingLayer->flushCompositingState(visibleContentsRect());
 --- a/Source/WebCore/rendering/RenderBoxModelObject.cpp
 +++ b/Source/WebCore/rendering/RenderBoxModelObject.cpp
 @@ -316,6 +316,10 @@
@@ -315,6 +362,406 @@
          // FIXME: Calling isVisibleInViewport() is not cheap. Find a way to make this faster.
          return isVisibleInViewport() ? DecodingMode::Synchronous : DecodingMode::Asynchronous;
      };
+--- a/Source/WebCore/platform/ScrollAnimationKinetic.cpp
++++ b/Source/WebCore/platform/ScrollAnimationKinetic.cpp
+@@ -27,9 +27,15 @@
+ #include "config.h"
+ #include "ScrollAnimationKinetic.h"
+ 
++#include "Color.h"
++#include "ColorConversion.h"
+ #include "PlatformWheelEvent.h"
+ #include "ScrollExtents.h"
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/Function.h>
++#include <wtf/Lock.h>
++#include <wtf/MathExtras.h>
++#include <wtf/Vector.h>
+ #include <wtf/text/TextStream.h>
+ 
+ /*
+@@ -65,16 +71,208 @@
+  *   f2(x) = t exp(-mx / 2)
+  */
+ 
+-static constexpr double decelFriction = 4;
++// UIScrollView loses 0.2 % of its speed per millisecond: -1000 * ln(0.998). A flick travels velocity / 2 pixels.
++static constexpr double decelFriction = 2.002;
++static constexpr double slowestVelocity = 15;
+ static constexpr double velocityAccumulationFloor = 0.33;
+ static constexpr double velocityAccumulationCeil = 1.0;
+-static constexpr double velocityAccumulationMax = 6.0;
++static constexpr double velocityAccumulationMax = 1.0;
+ static constexpr Seconds scrollCaptureThreshold { 150_ms };
+ 
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(ScrollAnimationKinetic);
+ 
++// Rubber band at the top and bottom of the page. It only moves the finished picture in the compositor (ThreadedCompositor),
++// scroll positions stay within their bounds. shortcut: one state per process, enough as long as a process shows one page.
++namespace {
++struct Overscroll {
++    Lock lock;
++    enum class Mode : uint8_t { Idle, Held, Spring } mode { Mode::Idle };
++    double raw { 0 }; // Distance of the finger beyond the edge, positive at the top.
++    double height { 900 };
++    double start { 0 };
++    double velocity { 0 };
++    MonotonicTime startTime;
++    const void* owner { nullptr };
++    Function<void()> schedule;
++    bool caught { false };
++    bool rootIsAnimating { false };
++
++    static constexpr double resistance = 0.55;
++    static constexpr double omega = 2 * piDouble / 0.45; // Critically damped, response 0.45 s.
++
++    double shown(double r) const { return r * height * resistance / (height + resistance * std::abs(r)); }
++    double unshown(double x) const { return x * height / (resistance * std::max(1., height - std::abs(x))); }
++    double slope(double r) const { return resistance * height * height / std::pow(height + resistance * std::abs(r), 2); }
++    std::pair<double, double> spring(MonotonicTime now) const
++    {
++        double t = (now - startTime).value(), b = velocity + omega * start, e = std::exp(-omega * t);
++        return { (start + b * t) * e, (b - omega * (start + b * t)) * e };
++    }
++    void release(double x, double v)
++    {
++        mode = Mode::Spring;
++        start = x;
++        velocity = v;
++        startTime = MonotonicTime::now();
++        if (schedule)
++            schedule();
++    }
++};
++}
++
++static Overscroll& overscroll()
++{
++    static NeverDestroyed<Overscroll> state;
++    return state;
++}
++
++void setOverscrollScheduler(const void* owner, Function<void()>&& schedule)
++{
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    if (!schedule && o.owner != owner)
++        return;
++    o.owner = owner;
++    o.schedule = WTFMove(schedule);
++    o.mode = Overscroll::Mode::Idle;
++    o.raw = 0;
++}
++
++// The finger touched the screen: grab what moves, at the place where it is.
++void touchCatchesScrolling()
++{
++    bool stopped = ScrollAnimationKinetic::stopAll();
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    if (o.mode == Overscroll::Mode::Spring) {
++        o.raw = o.unshown(o.spring(MonotonicTime::now()).first);
++        o.mode = Overscroll::Mode::Held;
++        stopped = true;
++    }
++    o.caught = stopped;
++}
++
++// Pages with blocking wheel listeners scroll on the main thread, which hears of the touch later.
++void touchCatchesMainThreadScrolling()
++{
++    if (!ScrollAnimationKinetic::stopAll())
++        return;
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    o.caught = true;
++}
++
++static std::atomic<uint32_t> s_overscrollColor { 0xffffff };
++
++void setOverscrollColor(const Color& color)
++{
++    auto [r, g, b, a] = (color.isValid() ? color : Color(Color::white)).toColorTypeLossy<SRGBA<uint8_t>>().resolved();
++    s_overscrollColor = a < 255 ? 0xffffff : r << 16 | g << 8 | b;
++}
++
++uint32_t overscrollColor()
++{
++    return s_overscrollColor;
++}
++
++// A tap that only stopped the page must not press anything.
++bool touchCaughtScrolling()
++{
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    return o.caught;
++}
++
++bool isOverscrolled()
++{
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    return o.mode == Overscroll::Mode::Held;
++}
++
++// Returns whether the movement was used up beyond the edge.
++bool dragOverscroll(double delta, double offset, double maximum, double height)
++{
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    if (maximum <= 0 || !delta)
++        return false;
++    if (o.mode != Overscroll::Mode::Held || !o.raw) {
++        if (!((delta > 0 && offset <= 0) || (delta < 0 && offset >= maximum)))
++            return false;
++        o.raw = 0;
++    }
++    o.height = height;
++    double raw = o.raw + delta;
++    o.raw = o.raw && std::signbit(raw) != std::signbit(o.raw) ? 0 : raw;
++    o.mode = o.raw ? Overscroll::Mode::Held : Overscroll::Mode::Idle;
++    if (o.schedule)
++        o.schedule();
++    return true;
++}
++
++bool releaseOverscroll(double velocity)
++{
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    o.rootIsAnimating = false;
++    if (o.mode != Overscroll::Mode::Held)
++        return false;
++    o.release(o.shown(o.raw), velocity * o.slope(o.raw));
++    o.raw = 0;
++    return true;
++}
++
++void rootScrollerWillAnimate(double height)
++{
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    o.rootIsAnimating = true;
++    o.height = height;
++}
++
++static void kineticScrollingHitEdge(double velocity)
++{
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    if (o.rootIsAnimating && o.mode == Overscroll::Mode::Idle)
++        o.release(0, -velocity * Overscroll::resistance);
++}
++
++double overscrollForFrame(bool& isAnimating)
++{
++    auto& o = overscroll();
++    Locker locker { o.lock };
++    isAnimating = false;
++    if (o.mode == Overscroll::Mode::Held)
++        return std::round(o.shown(o.raw));
++    if (o.mode != Overscroll::Mode::Spring)
++        return 0;
++    auto [x, v] = o.spring(MonotonicTime::now());
++    if (std::abs(x) < 0.5 && std::abs(v) < 20) {
++        o.mode = Overscroll::Mode::Idle;
++        return 0;
++    }
++    isAnimating = true;
++    return std::round(x);
++}
++
++static thread_local Vector<ScrollAnimationKinetic*> s_animations;
++
++bool ScrollAnimationKinetic::stopAll()
++{
++    bool stopped = false;
++    for (auto* animation : copyToVector(s_animations)) {
++        if (!s_animations.contains(animation) || !animation->isActive())
++            continue;
++        animation->stop();
++        stopped = true;
++    }
++    return stopped;
++}
++
+ ScrollAnimationKinetic::PerAxisData::PerAxisData(double lower, double upper, double initialOffset, double initialVelocity)
+     : m_lower(lower)
+     , m_upper(upper)
+@@ -85,25 +283,22 @@
+ {
+ }
+ 
+-bool ScrollAnimationKinetic::PerAxisData::animateScroll(Seconds elapsedTime)
++bool ScrollAnimationKinetic::PerAxisData::animateScroll(Seconds elapsedTime, double* impactVelocity)
+ {
+-    auto lastOffset = m_offset;
+-    auto lastTime = m_elapsedTime;
+     m_elapsedTime = elapsedTime;
+ 
+     double exponentialPart = exp(-decelFriction * m_elapsedTime.value());
+     m_offset = m_coef1 + m_coef2 * exponentialPart;
+     m_velocity = -decelFriction * m_coef2 * exponentialPart;
+ 
+-    if (m_offset < m_lower) {
+-        m_velocity = m_lower - m_offset;
+-        m_offset = m_lower;
+-    } else if (m_offset > m_upper) {
+-        m_velocity = m_upper - m_offset;
+-        m_offset = m_upper;
++    if (m_offset < m_lower || m_offset > m_upper) {
++        if (impactVelocity)
++            *impactVelocity = m_velocity;
++        m_offset = std::clamp(m_offset, m_lower, m_upper);
++        m_velocity = 0;
+     }
+ 
+-    if (std::abs(m_velocity) < 1 || (lastTime > 0_s && std::abs(m_offset - lastOffset) < 1)) {
++    if (std::abs(m_velocity) < slowestVelocity) {
+         m_offset = round(m_offset);
+         m_velocity = 0;
+     }
+@@ -114,9 +309,13 @@
+ ScrollAnimationKinetic::ScrollAnimationKinetic(ScrollAnimationClient& client)
+     : ScrollAnimation(Type::Kinetic, client)
+ {
++    s_animations.append(this);
+ }
+ 
+-ScrollAnimationKinetic::~ScrollAnimationKinetic() = default;
++ScrollAnimationKinetic::~ScrollAnimationKinetic()
++{
++    s_animations.removeAll(this);
++}
+ 
+ void ScrollAnimationKinetic::appendToScrollHistory(const PlatformWheelEvent& event)
+ {
+@@ -215,11 +414,17 @@
+     if (m_horizontalData && !m_horizontalData.value().animateScroll(elapsedTime))
+         m_horizontalData = std::nullopt;
+ 
+-    if (m_verticalData && !m_verticalData.value().animateScroll(elapsedTime))
++    double impactVelocity = 0;
++    std::optional<double> lastY;
++    if (m_verticalData && !m_verticalData.value().animateScroll(elapsedTime, &impactVelocity)) {
++        lastY = m_verticalData.value().offset();
+         m_verticalData = std::nullopt;
++    }
++    if (std::abs(impactVelocity) > 50)
++        kineticScrollingHitEdge(impactVelocity);
+ 
+     double x = m_horizontalData ? m_horizontalData.value().offset() : m_currentOffset.x();
+-    double y = m_verticalData ? m_verticalData.value().offset() : m_currentOffset.y();
++    double y = m_verticalData ? m_verticalData.value().offset() : lastY.value_or(m_currentOffset.y());
+     m_currentOffset = FloatPoint(x, y);
+     m_client.scrollAnimationDidUpdate(*this, m_currentOffset);
+ 
+--- a/Source/WebCore/platform/ScrollAnimationKinetic.h
++++ b/Source/WebCore/platform/ScrollAnimationKinetic.h
+@@ -44,7 +44,7 @@
+         double offset() { return m_offset; }
+         double velocity() { return m_velocity; }
+ 
+-        bool animateScroll(Seconds timeDelta);
++        bool animateScroll(Seconds timeDelta, double* impactVelocity = nullptr);
+ 
+     private:
+         double m_lower { 0 };
+@@ -74,6 +74,9 @@
+     FloatSize initialVelocity() { return m_initialVelocity; }
+     FloatPoint initialOffset() { return m_initialOffset; }
+ 
++    // A finger on the screen catches every running animation of this thread.
++    static bool stopAll();
++
+     FloatSize accumulateVelocityFromPreviousGesture(const MonotonicTime, const FloatPoint&, const FloatSize&);
+ 
+ private:
+--- a/Source/WebCore/page/scrolling/ScrollingTree.cpp
++++ b/Source/WebCore/page/scrolling/ScrollingTree.cpp
+@@ -48,6 +48,8 @@
+ 
+ namespace WebCore {
+ 
++void touchCatchesScrolling();
++
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(ScrollingTree);
+ 
+ using OrphanScrollingNodeMap = UncheckedKeyHashMap<ScrollingNodeID, RefPtr<ScrollingTreeNode>>;
+@@ -163,6 +165,9 @@
+ 
+     Locker locker { m_treeLock };
+ 
++    if (wheelEvent.phase() == PlatformWheelEventPhase::Began)
++        touchCatchesScrolling();
++
+     if (isMonitoringWheelEvents())
+         receivedWheelEventWithPhases(wheelEvent.phase(), wheelEvent.momentumPhase());
+ 
+--- a/Source/WebCore/page/scrolling/ScrollingTreeScrollingNode.cpp
++++ b/Source/WebCore/page/scrolling/ScrollingTreeScrollingNode.cpp
+@@ -211,6 +211,8 @@
+     return false;
+ }
+ 
++bool isOverscrolled();
++
+ bool ScrollingTreeScrollingNode::canHandleWheelEvent(const PlatformWheelEvent& wheelEvent, EventTargeting eventTargeting) const
+ {
+     if (!canHaveScrollbars())
+@@ -223,6 +225,11 @@
+     if (shouldRubberBand(wheelEvent, eventTargeting))
+         return true;
+ 
++    // The page itself gives way at its edges, see ScrollAnimationKinetic.cpp.
++    if (isRootNode() && maximumScrollPosition().y() > minimumScrollPosition().y()
++        && (isOverscrolled() || (wheelEvent.phase() == PlatformWheelEventPhase::Changed && std::abs(wheelEvent.deltaY()) > std::abs(wheelEvent.deltaX()))))
++        return true;
++
+     return eventCanScrollContents(wheelEvent);
+ }
+ 
+--- a/Source/WebCore/page/scrolling/coordinated/ScrollingTreeScrollingNodeDelegateCoordinated.cpp
++++ b/Source/WebCore/page/scrolling/coordinated/ScrollingTreeScrollingNodeDelegateCoordinated.cpp
+@@ -28,10 +28,15 @@
+ #include "ScrollingTreeScrollingNodeDelegateCoordinated.h"
+ 
+ #if ENABLE(ASYNC_SCROLLING) && USE(COORDINATED_GRAPHICS)
++#include "ScrollExtents.h"
+ #include "ScrollingTreeFrameScrollingNode.h"
+ 
+ namespace WebCore {
+ 
++bool dragOverscroll(double delta, double offset, double maximum, double height);
++bool releaseOverscroll(double velocity);
++void rootScrollerWillAnimate(double height);
++
+ ScrollingTreeScrollingNodeDelegateCoordinated::ScrollingTreeScrollingNodeDelegateCoordinated(ScrollingTreeScrollingNode& scrollingNode, bool scrollAnimatorEnabled)
+     : ThreadedScrollingTreeScrollingNodeDelegate(scrollingNode)
+     , m_scrollAnimatorEnabled(scrollAnimatorEnabled)
+@@ -51,6 +56,19 @@
+ 
+     updateUserScrollInProgressForEvent(wheelEvent);
+ 
++    if (scrollingNode().isRootNode()) {
++        double height = scrollingNode().scrollableAreaSize().height();
++        if (wheelEvent.isTransitioningToMomentumScroll()) {
++            if (releaseOverscroll(-wheelEvent.swipeVelocity().height()))
++                return true;
++            rootScrollerWillAnimate(height);
++        } else if (wheelEvent.phase() == PlatformWheelEventPhase::Changed) {
++            if (dragOverscroll(wheelEvent.deltaY(), scrollOffset().y(), scrollExtents().maximumScrollOffset().y(), height))
++                return true;
++        }
++    } else if (wheelEvent.isTransitioningToMomentumScroll())
++        releaseOverscroll(0);
++
+     return m_scrollController.handleWheelEvent(wheelEvent);
+ }
+ 
 --- a/Source/WebCore/platform/graphics/skia/SkiaPaintingEngine.cpp
 +++ b/Source/WebCore/platform/graphics/skia/SkiaPaintingEngine.cpp
 @@ -180,6 +180,31 @@
@@ -373,19 +820,38 @@
      return buffer;
 --- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
-@@ -56,6 +56,11 @@
+@@ -56,6 +56,14 @@
  #include <GLES2/gl2.h>
  #endif
  
 +namespace WebCore {
 +void beginTileUpdates();
 +bool hasDeferredTileUpdates();
++double overscrollForFrame(bool& isAnimating);
++uint32_t overscrollColor();
++void setOverscrollScheduler(const void* owner, Function<void()>&&);
 +}
 +
  namespace WebKit {
  using namespace WebCore;
  
-@@ -244,6 +249,7 @@
+@@ -104,6 +112,7 @@
+     m_attributes.viewportSize.scale(m_attributes.deviceScaleFactor);
+ 
+     m_surface->didCreateCompositingRunLoop(m_compositingRunLoop->runLoop());
++    setOverscrollScheduler(this, [this] { scheduleUpdate(); });
+ 
+ #if HAVE(DISPLAY_LINK)
+ #if USE(GLIB_EVENT_LOOP)
+@@ -151,6 +160,7 @@
+ void ThreadedCompositor::invalidate()
+ {
+     ASSERT(RunLoop::isMain());
++    setOverscrollScheduler(this, nullptr);
+     m_compositingRunLoop->stopUpdates();
+ #if HAVE(DISPLAY_LINK)
+     m_didRenderFrameTimer.stop();
+@@ -244,6 +254,7 @@
      if (!m_textureMapper)
          m_textureMapper = TextureMapper::create();
  
@@ -393,7 +859,7 @@
      m_sceneState->rootLayer().flushCompositingState(*m_textureMapper);
      for (auto& layer : m_sceneState->committedLayers())
          layer->flushCompositingState(*m_textureMapper);
-@@ -303,7 +309,7 @@
+@@ -303,7 +314,7 @@
      m_textureMapper->endClip();
      m_textureMapper->endPainting();
  
@@ -402,6 +868,25 @@
          scheduleUpdate();
  }
  
+@@ -362,8 +373,18 @@
+ 
+     m_surface->clearIfNeeded();
+ 
++    bool overscrollIsAnimating = false;
++    if (double overscroll = overscrollForFrame(overscrollIsAnimating)) {
++        viewportTransform.translate(0, overscroll);
++        uint32_t color = overscrollColor();
++        glClearColor((color >> 16 & 255) / 255.f, (color >> 8 & 255) / 255.f, (color & 255) / 255.f, 1);
++        glClear(GL_COLOR_BUFFER_BIT);
++    }
++
+     WTFBeginSignpost(this, PaintToGLContext);
+     paintToCurrentGLContext(viewportTransform, viewportSize);
++    if (overscrollIsAnimating)
++        scheduleUpdate();
+     WTFEndSignpost(this, PaintToGLContext);
+ 
+     uint32_t compositionRequestID = m_compositionRequestID.load();
 --- a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
 +++ b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
 @@ -1642,6 +1642,14 @@
@@ -447,7 +932,59 @@
      GdkEvent* touchEvent = reinterpret_cast<GdkEvent*>(event);
      uint32_t sequence = GPOINTER_TO_UINT(gdk_event_get_event_sequence(touchEvent));
  
-@@ -2243,8 +2256,11 @@
+@@ -2208,11 +2221,41 @@
+     webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Release, button, buttons, x, y, modifiers, nPress, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
+ }
+ 
++// Speed of the finger when it leaves the screen: slope over its last moments, zero if it rested before.
++// GTK's swipe gesture averages 150 ms and so loses half of an accelerating flick.
++struct TouchSample {
++    uint32_t time;
++    double x;
++    double y;
++};
++static Vector<TouchSample, 64> touchSamples;
++
++static FloatSize releaseVelocity(uint32_t now)
++{
++    constexpr uint32_t window = 70, rest = 50;
++    constexpr float fastest = 6000;
++    if (touchSamples.size() < 2 || now - touchSamples.last().time > rest)
++        return { };
++    double n = 0, t = 0, x = 0, y = 0, tt = 0, tx = 0, ty = 0;
++    for (auto& sample : touchSamples) {
++        if (touchSamples.last().time - sample.time > window)
++            continue;
++        double s = (static_cast<double>(sample.time) - touchSamples.last().time) / 1000;
++        n++, t += s, x += sample.x, y += sample.y, tt += s * s, tx += s * sample.x, ty += s * sample.y;
++    }
++    double d = n * tt - t * t;
++    if (n < 2 || d <= 0)
++        return { };
++    return { std::clamp<float>((n * tx - t * x) / d, -fastest, fastest), std::clamp<float>((n * ty - t * y) / d, -fastest, fastest) };
++}
++
+ static void webkitWebViewBaseTouchDragBegin(WebKitWebViewBase* webViewBase, gdouble startX, gdouble startY, GtkGesture* gesture)
+ {
+     WebKitWebViewBasePrivate* priv = webViewBase->priv;
+     priv->dragOffset.set(0, 0);
+     priv->isBeingDragged = false;
++    touchSamples.clear();
++    touchSamples.append({ gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(gesture)), 0, 0 });
+ 
+     auto* sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
+     auto* event = gtk_gesture_get_last_event(gesture, sequence);
+@@ -2223,6 +2266,9 @@
+ static void webkitWebViewBaseTouchDragUpdate(WebKitWebViewBase* webViewBase, double offsetX, double offsetY, GtkGesture* gesture)
+ {
+     WebKitWebViewBasePrivate* priv = webViewBase->priv;
++    if (touchSamples.size() >= 64)
++        touchSamples.remove(0, 32);
++    touchSamples.append({ gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(gesture)), offsetX, offsetY });
+     if (priv->pageGrabbedTouch)
+         return;
+ 
+@@ -2243,8 +2289,11 @@
              // Drag after long press forwards emulated mouse events (for e.g. text selection)
              webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, x, y, modifiers, 1, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
              webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Press, GDK_BUTTON_PRIMARY, 0, x, y, modifiers, 0, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
@@ -460,3 +997,29 @@
      }
  
      if (priv->isLongPressed)
+@@ -2283,6 +2332,7 @@
+ 
+ static void webkitWebViewBaseTouchDragCancel(WebKitWebViewBase* webViewBase, GdkEventSequence*, GtkGesture*)
+ {
++    webkitWebViewBaseSynthesizeWheelEvent(webViewBase, 0, 0, 0, 0, WheelEventPhase::NoPhase, WheelEventPhase::Began, true);
+     if (auto* controller = webkitWebViewBaseViewGestureController(webViewBase))
+         controller->cancelSwipe();
+ }
+@@ -2290,9 +2340,16 @@
+ static void webkitWebViewBaseTouchSwipe(WebKitWebViewBase* webViewBase, gdouble velocityX, gdouble velocityY, GtkGesture* gesture)
+ {
+     WebKitWebViewBasePrivate* priv = webViewBase->priv;
+-    if (priv->pageGrabbedTouch || !priv->isBeingDragged || priv->isLongPressed)
++    if (priv->pageGrabbedTouch || priv->isLongPressed)
+         return;
+ 
++    auto velocity = releaseVelocity(gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(gesture)));
++    velocityX = velocity.width();
++    velocityY = velocity.height();
++    // Without a drag this still ends a rubber band that was caught.
++    if (!priv->isBeingDragged)
++        velocityX = velocityY = 0;
++
+     double x, y;
+     if (gtk_gesture_get_point(gesture, gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture)), &x, &y)) {
+         auto* sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
