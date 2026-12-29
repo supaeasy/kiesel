@@ -2548,10 +2548,32 @@
      GdkEvent* touchEvent = reinterpret_cast<GdkEvent*>(event);
      uint32_t sequence = GPOINTER_TO_UINT(gdk_event_get_event_sequence(touchEvent));
  
-@@ -2208,11 +2244,41 @@
-     webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Release, button, buttons, x, y, modifiers, nPress, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
- }
+@@ -2192,20 +2228,42 @@
+     if (priv->isBeingDragged)
+         return;
  
+-    unsigned button;
+-    unsigned buttons;
+-    if (priv->isLongPressed) {
+-        button = GDK_BUTTON_SECONDARY;
+-        buttons = GDK_BUTTON3_MASK;
+-    } else {
+-        button = GDK_BUTTON_PRIMARY;
+-        buttons = GDK_BUTTON1_MASK;
+-    }
++    unsigned button = priv->isLongPressed ? GDK_BUTTON_SECONDARY : GDK_BUTTON_PRIMARY;
+ 
+     unsigned modifiers = modifiersForSynthesizedEvent(gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(gesture)));
+-    webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, x, y, modifiers, nPress, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
+-    webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Press, button, 0, x, y, modifiers, nPress, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
+-    webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Release, button, buttons, x, y, modifiers, nPress, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
++    // Pages tell fingers from a mouse by the pointer type, for instance to show controls only when a mouse moves.
++    // No button is pressed any more after the release, otherwise there is neither a pointerup nor another pointerdown.
++    webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, x, y, modifiers, nPress, touchPointerEventType(), PlatformMouseEvent::IsTouch::Yes);
++    webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Press, button, 0, x, y, modifiers, nPress, touchPointerEventType(), PlatformMouseEvent::IsTouch::Yes);
++    webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Release, button, 0, x, y, modifiers, nPress, touchPointerEventType(), PlatformMouseEvent::IsTouch::Yes);
++}
++
 +// Speed of the finger when it leaves the screen: slope over its last moments, zero if it rested before.
 +// GTK's swipe gesture averages 150 ms and so loses half of an accelerating flick.
 +struct TouchSample {
@@ -2578,10 +2600,10 @@
 +    if (n < 2 || d <= 0)
 +        return { };
 +    return { std::clamp<float>((n * tx - t * x) / d, -fastest, fastest), std::clamp<float>((n * ty - t * y) / d, -fastest, fastest) };
-+}
-+
+ }
+ 
  static void webkitWebViewBaseTouchDragBegin(WebKitWebViewBase* webViewBase, gdouble startX, gdouble startY, GtkGesture* gesture)
- {
+@@ -2213,6 +2271,8 @@
      WebKitWebViewBasePrivate* priv = webViewBase->priv;
      priv->dragOffset.set(0, 0);
      priv->isBeingDragged = false;
@@ -2590,7 +2612,7 @@
  
      auto* sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
      auto* event = gtk_gesture_get_last_event(gesture, sequence);
-@@ -2223,6 +2289,9 @@
+@@ -2223,6 +2283,9 @@
  static void webkitWebViewBaseTouchDragUpdate(WebKitWebViewBase* webViewBase, double offsetX, double offsetY, GtkGesture* gesture)
  {
      WebKitWebViewBasePrivate* priv = webViewBase->priv;
@@ -2600,20 +2622,27 @@
      if (priv->pageGrabbedTouch)
          return;
  
-@@ -2243,8 +2312,11 @@
+@@ -2243,8 +2306,11 @@
              // Drag after long press forwards emulated mouse events (for e.g. text selection)
              webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, x, y, modifiers, 1, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
              webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Press, GDK_BUTTON_PRIMARY, 0, x, y, modifiers, 0, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
 -        } else
 +        } else {
 +            // Forget the position of the last tap for the same reason.
-+            webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, -1, -1, modifiers, 0, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
++            webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, -1, -1, modifiers, 0, touchPointerEventType(), PlatformMouseEvent::IsTouch::Yes);
              webkitWebViewBaseSynthesizeWheelEvent(webViewBase, event, 0, 0, x, y, WheelEventPhase::Began, WheelEventPhase::NoPhase, true);
 +        }
      }
  
      if (priv->isLongPressed)
-@@ -2283,6 +2355,7 @@
+@@ -2277,12 +2343,13 @@
+         double x, y;
+         gtk_gesture_drag_get_start_point(GTK_GESTURE_DRAG(gesture), &x, &y);
+         unsigned modifiers = modifiersForSynthesizedEvent(gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(gesture)));
+-        webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Release, GDK_BUTTON_PRIMARY, GDK_BUTTON1_MASK, x + offsetX, y + offsetY, modifiers, 0, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
++        webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Release, GDK_BUTTON_PRIMARY, 0, x + offsetX, y + offsetY, modifiers, 0, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
+     }
+ }
  
  static void webkitWebViewBaseTouchDragCancel(WebKitWebViewBase* webViewBase, GdkEventSequence*, GtkGesture*)
  {
@@ -2621,7 +2650,7 @@
      if (auto* controller = webkitWebViewBaseViewGestureController(webViewBase))
          controller->cancelSwipe();
  }
-@@ -2290,9 +2363,16 @@
+@@ -2290,9 +2357,16 @@
  static void webkitWebViewBaseTouchSwipe(WebKitWebViewBase* webViewBase, gdouble velocityX, gdouble velocityY, GtkGesture* gesture)
  {
      WebKitWebViewBasePrivate* priv = webViewBase->priv;

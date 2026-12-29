@@ -12,7 +12,8 @@ Dieser Bau nutzt NEON und ändert, was auf einem Tablet ohne Maus und mit langsa
   JPEG gleich auf 1/2, 1/4 oder 1/8, nie kleiner als angezeigt. Entpacktes bleibt 4 statt 1 s liegen
 - Bilder mit wirkungsloser Drehung (`translateZ(0)`) bekommen keine eigene Ebene
 - fertige Kacheln einen Bildschirm länger behalten, höchstens 8 wartende Malaufträge
-- ein Finger ist keine Maus: kein `:hover` beim Wischen, keine künstlichen Mausbewegungen
+- ein Finger ist keine Maus: kein `:hover` beim Wischen, keine künstlichen Mausbewegungen, Zeigerereignisse melden `touch` statt `mouse`,
+  und nach dem Loslassen kommt `pointerup` (fehlte in WebKitGTK)
 - Schwung wie unter iOS: Tempo aus den letzten 70 ms vor dem Loslassen (statt Mittel über 150 ms), Bremsrate 0,998 je ms (vorher doppelt so stark),
   Ausrollen bis 15 px/s, Berühren hält sofort an, ohne dabei etwas anzutippen, Gummiband oben und unten (Feder ohne Nachschwingen, 0,45 s)
 - fertige Bilder gehen direkt an den Fenstermanager (eigene Wayland-Fläche über dem Fenster), GTK malt sie nicht noch einmal ab.
