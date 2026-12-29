@@ -1,0 +1,39 @@
+diff --git a/devices/a5/tools/linux-nfs-export.sh b/devices/a5/tools/linux-nfs-export.sh
+index 70761dc..818e118 100755
+--- a/devices/a5/tools/linux-nfs-export.sh
++++ b/devices/a5/tools/linux-nfs-export.sh
+@@ -57,9 +57,9 @@ firewall_note() {
+ 
+ case "${1:-}" in
+ on)
+-    [ -d "$SRC" ] || fail "no rootfs at $SRC -- run ./cascadia $COMMAND_DEVICE rootfs first (or set SRC=)"
+-    [ -x "$SRC/sbin/$NFS_STAGE2" ] || fail "$SRC has no /sbin/$NFS_STAGE2 -- stage 1 would refuse it"
+-    [ -x "$SRC/sbin/mount.nfs" ] || echo "warning: no mount.nfs in the initramfs yet -- run: bash $ROOT/scripts/add-apk-packages.sh nfs-utils" >&2
++    [ -f "$DESKTOP_TAR" ] || [ -d "$SRC" ] || fail "no rootfs at $SRC -- run ./cascadia $COMMAND_DEVICE rootfs first (or set SRC=)"
++    [ -f "$DESKTOP_TAR" ] || [ -x "$SRC/sbin/$NFS_STAGE2" ] || fail "$SRC has no /sbin/$NFS_STAGE2 -- stage 1 would refuse it"
++    [ -f "$DESKTOP_TAR" ] || [ -x "$SRC/sbin/mount.nfs" ] || echo "warning: no mount.nfs in the initramfs yet -- run: bash $ROOT/scripts/add-apk-packages.sh nfs-utils" >&2
+     have exportfs || fail "no exportfs -- install nfs-utils (Arch: sudo pacman -S nfs-utils)"
+     have rsync || fail "no rsync"
+ 
+diff --git a/lib/appleusb.py b/lib/appleusb.py
+index f78106b..7426df8 100755
+--- a/lib/appleusb.py
++++ b/lib/appleusb.py
+@@ -65,7 +65,7 @@ RECOVERY = (0x1280, 0x1281, 0x1282, 0x1283)
+ MODES = {DFU: 'DFU', WTF: 'WTF'}
+ MODES.update({p: 'Recovery' for p in RECOVERY})
+ 
+-TIMEOUT = 10000          # ms, as libirecovery's USB_TIMEOUT
++TIMEOUT = 60000          # ms, as libirecovery's USB_TIMEOUT
+ DFU_PACKET = 0x800
+ RECOVERY_PACKET = 0x8000
+ # The DFU suffix libirecovery appends to the last packet: bcdDevice,
+@@ -242,6 +242,8 @@ class Device:
+ 
+     def _send_recovery(self, data, progress):
+         self.ctrl(0x41, 0, 0, 0, None)
++        if len(data) % 512 == 0:
++            data += bytes(16)       # VirtualBox loses a zero-length packet: end on a short one
+         n = len(data)
+         for off in range(0, n, RECOVERY_PACKET):
+             chunk = data[off:off + RECOVERY_PACKET]

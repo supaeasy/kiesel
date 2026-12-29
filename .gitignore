@@ -1,0 +1,12 @@
+target/
+__pycache__/
+# gehört Apple, nicht weitergeben
+*.fw
+*.macho
+*.ipsw
+*.shsh*
+*.ipa
+# Sicherungen enthalten Zugangsdaten
+*.tar
+*.tar.zst
+*.tgz

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Kiesel: ein einziges Fenster, keine Rahmen, keine Menüs. -->
+<labwc_config>
+  <core><decoration>server</decoration><gap>0</gap></core>
+  <keyboard></keyboard>
+  <mouse><context name="Root"></context></mouse>
+  <windowRules><windowRule identifier="*" serverDecoration="no"/></windowRules>
+  <touch deviceName="S5L8940X Capacitive TouchScreen" mapToOutput="Unknown-1" mouseEmulation="no"/>
+</labwc_config>

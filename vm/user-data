@@ -1,0 +1,15 @@
+#cloud-config
+# Anmeldung nur mit Schluessel (~/.ssh/kiesel-vm auf dem Windows-PC), nur von diesem PC erreichbar
+timezone: Europe/Berlin
+ssh_pwauth: false
+users:
+  - name: kiesel
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID81DXe/oi7khh+jCmV4WsI+Ll0MF768kKoy5IitgZVz kiesel-vm
+package_update: true
+# linux-generic: dem Cloud-Kernel fehlen Module fuer USB-Netzwerk und NFS
+packages: [linux-generic, git, rsync, curl, unzip, usbutils, python3-usb]
+power_state: {mode: reboot, condition: true}

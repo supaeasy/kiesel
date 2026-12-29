@@ -1,0 +1,61 @@
+* { font-family: "Inter", "DejaVu Sans", sans-serif; outline: none; -gtk-icon-shadow: none; text-shadow: none; }
+window, .page { background: #101216; color: #f2f3f5; }
+.page { padding: 16px; }
+label { color: #f2f3f5; font-size: 16px; }
+
+button { min-width: 44px; min-height: 44px; padding: 0 12px; border: none; border-radius: 12px; box-shadow: none;
+  background: rgba(255,255,255,.09); color: #f2f3f5; transition: background-color 180ms ease-out; }
+/* Rückmeldung sofort beim Berühren, ausklingen darf sie. */
+button:active { background: rgba(255,255,255,.28); transition: none; }
+button:disabled { background: transparent; color: #6d737c; }
+button:disabled image { color: #6d737c; }
+
+.status { background: #101216; }
+.status label { font-size: 14px; font-weight: 600; min-height: 32px; }
+.toolbar { background: #1a1d23; padding: 6px 8px; }
+.toolbar button { background: transparent; }
+.toolbar button:active { background: rgba(255,255,255,.28); }
+.tabcount { font-weight: 700; }
+entry { min-height: 44px; border: none; border-radius: 12px; padding: 0 14px; font-size: 17px; box-shadow: none;
+  background: #2a2e36; color: #f2f3f5; caret-color: #5aa9ff; }
+entry:focus { background: #353a44; }
+entry selection { background: #2f6fb5; color: white; }
+progressbar trough, progressbar progress { min-height: 3px; border: none; border-radius: 0; background: transparent; }
+progressbar progress { background: #5aa9ff; }
+
+.clock { font-size: 104px; font-weight: 300; letter-spacing: -3px; }
+.date { font-size: 21px; color: #aab0ba; }
+.tile { border-radius: 26px; min-width: 210px; min-height: 170px; background: #1f232b; }
+.tile label { font-size: 20px; font-weight: 600; }
+.tile.browser image { color: #6db3ff; }
+.tile.plex image { color: #f0b429; }
+
+.heading { font-size: 20px; font-weight: 700; }
+.toolbar .heading { min-height: 44px; }
+.note { font-size: 18px; color: #c3c8d0; }
+.code { font-size: 72px; font-weight: 700; letter-spacing: 12px; }
+.row { background: #1f232b; padding: 8px 16px; min-height: 48px; }
+.tabhost { font-size: 13px; color: #aab0ba; }
+.jump { font-size: 18px; font-weight: 600; }
+.row.current { background: #274a70; }
+.title { color: #f2f3f5; }
+.sub { color: #aab0ba; }
+.here { color: #5aa9ff; }
+.dark { color: #101216; }
+
+.sheet { background: #22262e; border-radius: 0 0 22px 22px; }
+.sheet .inner { padding: 20px 24px 6px 24px; }
+.grip { background: #6d737c; border-radius: 3px; min-width: 44px; min-height: 5px; }
+.on { background: #2f6fb5; }
+.danger { background: #a3312b; }
+scale { min-height: 44px; padding: 0 10px; }
+scale trough { min-height: 6px; border: none; border-radius: 3px; background: rgba(255,255,255,.2); }
+scale highlight { border: none; border-radius: 3px; background: #5aa9ff; }
+scale slider { min-width: 26px; min-height: 26px; margin: -10px; border: none; border-radius: 13px; background: white; box-shadow: none; }
+
+.player { background: black; }
+.controls { background: rgba(16,18,22,.86); padding: 12px 20px 16px 20px; }
+.controls button { background: transparent; min-width: 56px; min-height: 52px; }
+.controls button:active { background: rgba(255,255,255,.28); }
+.time { font-size: 15px; font-feature-settings: "tnum"; }
+overshoot, undershoot { background: none; }

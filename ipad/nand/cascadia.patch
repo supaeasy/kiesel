@@ -1,0 +1,67 @@
+diff --git a/devices/a5/patches/files/drivers/power/supply/apple-pmu-charger.c b/devices/a5/patches/files/drivers/power/supply/apple-pmu-charger.c
+index 132aa70..dadd284 100644
+--- a/devices/a5/patches/files/drivers/power/supply/apple-pmu-charger.c
++++ b/devices/a5/patches/files/drivers/power/supply/apple-pmu-charger.c
+@@ -32,8 +32,9 @@
+  * input_current_limit.
+  *
+  * The rules this file keeps:
+- *  - 0x3d is the only register it writes.  pmu_chg_write() refuses any
+- *    other.  It never reads 0x01..0x09: those clear on read.
++ *  - 0x3d is the only register pmu_chg_write() writes.  Besides it, only
++ *    0x1b bit 2 (input suspend) is cleared, never set.  It never reads
++ *    0x01..0x09: those clear on read.
+  *  - It writes nothing until armed (module parameter, default off); until
+  *    then it logs what it would do.  Disarming puts back the value it found
+  *    at probe.
+@@ -56,7 +57,9 @@
+ 
+ #define PMU_STATUS0		0x0a	/* bit 6: VBUS there */
+ #define PMU_STATUS0_VBUS	BIT(6)
+-#define PMU_ILIM		0x3d	/* the only register written */
++#define PMU_ILIM		0x3d
++#define PMU_SUSPEND		0x1b	/* bit 2: USB input suspended */
++#define PMU_SUSPEND_INPUT	BIT(2)
+ 
+ #define ILIM_MIN_CODE		0x02	/* < 100 mA; also the PMU's own sag value */
+ #define ILIM_STEP		8	/* codes per ramp step, 100 mA */
+@@ -265,6 +268,17 @@ static void pmu_chg_work(struct work_struct *w)
+ 		pmu_chg_sagged(c, c->last_written);
+ 		target = min(target, c->ceiling);
+ 	}
++	/*
++	 * Started without a cable, iBEC hands over with the input suspended and
++	 * the battery drains on any charger.  Its own apply step clears the bit
++	 * for every limit above 100 mA; so does this, before the ramp.
++	 */
++	if (target > ILIM_MIN_CODE &&
++	    regmap_test_bits(c->map, PMU_SUSPEND, PMU_SUSPEND_INPUT) > 0) {
++		int ret = regmap_clear_bits(c->map, PMU_SUSPEND, PMU_SUSPEND_INPUT);
++
++		dev_info(c->dev, "input was suspended (0x1b bit 2): cleared, %d\n", ret);
++	}
+ 	if (cur < target)
+ 		pmu_chg_ramp(c, cur, target);
+ 	else if (cur > target)
+diff --git a/lib/appleusb.py b/lib/appleusb.py
+index f78106b..7426df8 100755
+--- a/lib/appleusb.py
++++ b/lib/appleusb.py
+@@ -65,7 +65,7 @@ RECOVERY = (0x1280, 0x1281, 0x1282, 0x1283)
+ MODES = {DFU: 'DFU', WTF: 'WTF'}
+ MODES.update({p: 'Recovery' for p in RECOVERY})
+ 
+-TIMEOUT = 10000          # ms, as libirecovery's USB_TIMEOUT
++TIMEOUT = 60000          # ms, as libirecovery's USB_TIMEOUT
+ DFU_PACKET = 0x800
+ RECOVERY_PACKET = 0x8000
+ # The DFU suffix libirecovery appends to the last packet: bcdDevice,
+@@ -242,6 +242,8 @@ class Device:
+ 
+     def _send_recovery(self, data, progress):
+         self.ctrl(0x41, 0, 0, 0, None)
++        if len(data) % 512 == 0:
++            data += bytes(16)       # VirtualBox loses a zero-length packet: end on a short one
+         n = len(data)
+         for off in range(0, n, RECOVERY_PACKET):
+             chunk = data[off:off + RECOVERY_PACKET]

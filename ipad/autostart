@@ -1,0 +1,5 @@
+# Kiesel statt Cascadias Leiste und Hintergrund. Startet nach einem Absturz neu.
+# GLib erkennt die Zone nur über den Namen, Cascadias /etc/localtime ist eine Kopie ohne Namen.
+export TZ=Europe/Berlin
+# Drehen und Bildschirmtastatur bringt Kiesel selbst mit.
+while kill -0 "$LABWC_PID" 2>/dev/null; do kiesel >/tmp/kiesel.log 2>&1; sleep 1; done &
