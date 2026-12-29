@@ -7,5 +7,8 @@ Z=/usr/local/lib/kiesel
 [ -e /dev/zram0 ] || { insmod $Z/zsmalloc.ko && insmod $Z/zram.ko && echo 384M > /sys/block/zram0/disksize \
     && mkswap /dev/zram0 && swapon -p 100 /dev/zram0 && echo 100 > /proc/sys/vm/swappiness && echo 0 > /proc/sys/vm/page-cluster \
     && echo 8192 > /proc/sys/vm/min_free_kbytes; } >/tmp/zram.log 2>&1
+# Eigenes WebKit für diesen Prozessor (siehe webkit/). Fehlt es oder passt es nach einer Aktualisierung nicht mehr, gilt das von Alpine.
+W=/usr/local/lib/kiesel/webkit
+[ ! -e $W/libwebkit2gtk-4.1.so.0 ] || LD_LIBRARY_PATH=$W ldd /usr/local/bin/kiesel 2>&1 | grep -q '^Error' || export LD_LIBRARY_PATH=$W
 # Drehen und Bildschirmtastatur bringt Kiesel selbst mit.
 while kill -0 "$LABWC_PID" 2>/dev/null; do kiesel >/tmp/kiesel.log 2>&1; sleep 1; done &

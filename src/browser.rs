@@ -257,6 +257,7 @@ impl Browser {
         let Some(v) = self.view.borrow_mut().take() else { return };
         if self.warm.replace(false) {
             self.holder.remove(&v);
+            v.terminate_web_process();
             unsafe { v.destroy() };
             return;
         }
@@ -264,6 +265,8 @@ impl Browser {
             t.state = v.session_state().and_then(|s| s.serialize());
         }
         self.holder.remove(&v);
+        // Von selbst endet der Webprozess erst nach Sekunden, so lange fehlt dem Film der Speicher am Stück.
+        v.terminate_web_process();
         unsafe { v.destroy() };
     }
 
@@ -373,13 +376,14 @@ impl Browser {
         v.connect_enter_fullscreen(glib::clone!(@weak self as b => @default-return false, move |_| { b.bar.hide(); b.progress.hide(); false }));
         v.connect_leave_fullscreen(glib::clone!(@weak self as b => @default-return false, move |_| { b.bar.show(); b.sync(); false }));
         // Zu grosse Seiten beendet das System: sagen statt weisse Fläche zeigen.
-        v.connect_web_process_terminated(|v, _| {
+        v.connect_web_process_terminated(glib::clone!(@weak self as b => move |v, _| {
+            if b.view.borrow().as_ref() != Some(v) { return; } // selbst beendet, siehe stash()
             let url = v.uri().unwrap_or_default();
             v.load_alternate_html(
                 "<meta name=viewport content='width=device-width'><body style='font:20px sans-serif;text-align:center;padding:20vh 10vw;color:#444'>\
                  <h2>Diese Seite war zu gross</h2><p>Dem iPad ging der Speicher aus. Tippe oben auf „Neu laden“, um es noch einmal zu versuchen.",
                 &url, None);
-        });
+        }));
         v
     }
 

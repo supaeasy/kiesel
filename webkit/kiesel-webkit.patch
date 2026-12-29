@@ -1,0 +1,462 @@
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStore.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStore.cpp
+@@ -25,6 +25,7 @@
+ #include "CoordinatedTileBuffer.h"
+ #include "GraphicsLayer.h"
+ #include "TextureMapper.h"
++#include <algorithm>
+ #include <wtf/SystemTracing.h>
+ 
+ namespace WebCore {
+@@ -49,8 +50,10 @@
+ 
+ void CoordinatedBackingStore::processPendingUpdates(TextureMapper& textureMapper)
+ {
++    // Only tiles revealed by scrolling may appear late. A new layer often replaces content that is already on screen.
++    bool mayDefer = std::ranges::any_of(m_tiles.values(), [](auto& tile) { return tile.canBePainted(); });
+     for (auto& tile : m_tiles.values())
+-        tile.processPendingUpdates(textureMapper);
++        tile.processPendingUpdates(textureMapper, mayDefer);
+ }
+ 
+ void CoordinatedBackingStore::resize(const FloatSize& size, float scale)
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreProxy.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreProxy.cpp
+@@ -136,7 +136,7 @@
+     if (shouldCreateAndDestroyTiles) {
+         IntRect contentsRect = mapFromContents(unscaledContentsRect);
+         IntRect visibleRect = mapFromContents(unscaledVisibleRect);
+-        float coverAreaMultiplier = MemoryPressureHandler::singleton().isUnderMemoryPressure() ? 1.0f : 2.0f;
++        float coverAreaMultiplier = MemoryPressureHandler::singleton().isUnderMemoryPressure() ? 1.5f : 2.0f;
+         createOrDestroyTiles(visibleRect, contentsRect, coverAreaMultiplier, tilesToCreate, tilesToRemove);
+     }
+ 
+@@ -414,7 +414,8 @@
+     // The keep rect is an inflated version of the cover rect, inflated in tile dimensions.
+     keepRect.unite(coverRect);
+     keepRect.inflateX(m_tileSize.width() / 2);
+-    keepRect.inflateY(m_tileSize.height() / 2);
++    // Painting a tile again costs far more than keeping it (1 MB each), and scrolling back to it would show a gap.
++    keepRect.inflateY(m_tileSize.height() / 2 + m_visibleRect.height());
+     keepRect.intersect(m_contentsRect);
+ 
+     ASSERT(coverRect.isEmpty() || keepRect.contains(coverRect));
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreTile.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreTile.cpp
+@@ -29,6 +29,30 @@
+ 
+ namespace WebCore {
+ 
++// Slow CPU painting must not stop scrolling: per frame there is a small time budget to wait for and upload tiles that
++// were not visible yet, the rest follows with the next frames. Tiles already on screen always change together, otherwise
++// old and new content would be mixed. After a while we do wait, so that painting cannot fall behind without bounds.
++static constexpr Seconds tileUpdateBudget { 8_ms };
++static constexpr Seconds maximumTileDelay { 300_ms };
++static thread_local MonotonicTime s_deferredSince;
++static thread_local MonotonicTime s_tileDeadline;
++static thread_local bool s_didUpdateTile;
++static thread_local bool s_hasDeferredTiles;
++
++void beginTileUpdates()
++{
++    s_tileDeadline = MonotonicTime::now() + tileUpdateBudget;
++    s_didUpdateTile = false;
++    if (!s_hasDeferredTiles)
++        s_deferredSince = { };
++    s_hasDeferredTiles = false;
++}
++
++bool hasDeferredTileUpdates()
++{
++    return s_hasDeferredTiles;
++}
++
+ CoordinatedBackingStoreTile::CoordinatedBackingStoreTile(float scale)
+     : m_scale(scale)
+ {
+@@ -41,7 +65,7 @@
+     m_updates.append(WTFMove(update));
+ }
+ 
+-void CoordinatedBackingStoreTile::processPendingUpdates(TextureMapper& textureMapper)
++void CoordinatedBackingStoreTile::processPendingUpdates(TextureMapper& textureMapper, bool mayDeferTile)
+ {
+     auto updates = WTFMove(m_updates);
+     auto updatesCount = updates.size();
+@@ -54,6 +78,19 @@
+         if (!update.buffer)
+             continue;
+ 
++        bool mayDefer = mayDeferTile && !m_texture && (!s_deferredSince || MonotonicTime::now() - s_deferredSince < maximumTileDelay);
++        if (!mayDefer)
++            update.buffer->waitUntilPaintingComplete();
++        else if ((s_didUpdateTile && MonotonicTime::now() >= s_tileDeadline) || !update.buffer->waitUntilPaintingComplete(s_tileDeadline)) {
++            if (!s_deferredSince)
++                s_deferredSince = MonotonicTime::now();
++            s_hasDeferredTiles = true;
++            for (unsigned i = updateIndex; i < updatesCount; ++i)
++                m_updates.append(WTFMove(updates[i]));
++            break;
++        }
++        s_didUpdateTile = true;
++
+         WTFBeginSignpost(this, CoordinatedSwapBuffer, "%u/%lu, rect %ix%i+%i+%i", updateIndex + 1, updatesCount, update.tileRect.x(), update.tileRect.y(), update.tileRect.width(), update.tileRect.height());
+ 
+         ASSERT(textureMapper.maxTextureSize().width() >= update.tileRect.size().width());
+@@ -74,10 +111,6 @@
+             m_texture->reset(update.tileRect.size(), flags);
+         WTFEndSignpost(this, AcquireTexture);
+ 
+-        WTFBeginSignpost(this, WaitPaintingCompletion);
+-        update.buffer->waitUntilPaintingComplete();
+-        WTFEndSignpost(this, WaitPaintingCompletion);
+-
+ #if USE(SKIA)
+         if (update.buffer->isBackedByOpenGL()) {
+             WTFBeginSignpost(this, CopyTextureGPUToGPU);
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreTile.h
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreTile.h
+@@ -47,7 +47,7 @@
+     };
+     void addUpdate(Update&&);
+ 
+-    void processPendingUpdates(TextureMapper&);
++    void processPendingUpdates(TextureMapper&, bool mayDefer);
+ 
+     bool canBePainted() const { return !!m_texture; }
+ 
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.cpp
+@@ -705,8 +705,13 @@
+     return !hasOpacityZeroFilter;
+ }
+ 
++void waitForPaintingBacklog();
++
+ void CoordinatedPlatformLayer::updateBackingStore()
+ {
++    // Before taking the lock, the compositor needs it for every frame.
++    waitForPaintingBacklog();
++
+     Locker locker { m_lock };
+     if (!m_backingStoreProxy)
+         return;
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedTileBuffer.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedTileBuffer.cpp
+@@ -116,6 +116,14 @@
+     });
+ }
+ 
++bool CoordinatedTileBuffer::waitUntilPaintingComplete(MonotonicTime deadline)
++{
++    Locker locker { m_painting.lock };
++    return m_painting.condition.waitUntil(m_painting.lock, deadline, [this] {
++        return m_painting.state == PaintingState::Complete;
++    });
++}
++
+ Ref<CoordinatedTileBuffer> CoordinatedUnacceleratedTileBuffer::create(const IntSize& size, Flags flags)
+ {
+     return adoptRef(*new CoordinatedUnacceleratedTileBuffer(size, flags));
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedTileBuffer.h
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedTileBuffer.h
+@@ -34,6 +34,7 @@
+ #include <wtf/Condition.h>
+ #include <wtf/Lock.h>
+ #include <wtf/MallocSpan.h>
++#include <wtf/MonotonicTime.h>
+ #include <wtf/Ref.h>
+ #include <wtf/ThreadSafeRefCounted.h>
+ 
+@@ -67,6 +68,7 @@
+     virtual void beginPainting();
+     virtual void completePainting();
+     void waitUntilPaintingComplete();
++    bool waitUntilPaintingComplete(MonotonicTime deadline);
+ 
+ #if USE(SKIA)
+     SkCanvas* canvas();
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -9258,9 +9258,9 @@
+ 
+     RefPtr oldHoveredElement = WTFMove(m_hoveredElement);
+ 
+-    // A touch release does not set a new hover target; clearing the element we're working with
+-    // will clear the chain of hovered elements all the way to the top of the tree.
+-    if (request.touchRelease())
++    // A finger does not hover; clearing the element we're working with will clear the chain of hovered
++    // elements all the way to the top of the tree. A tap sets :hover with its mouse event.
++    if (request.type().contains(HitTestRequest::Type::TouchEvent))
+         innerElementInDocument = nullptr;
+ 
+     // Check to see if the hovered Element has changed.
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -3696,6 +3696,11 @@
+ 
+ void EventHandler::dispatchFakeMouseMoveEventSoon()
+ {
++    // Touch only device: scrolling with a finger records a mouse position, there is no pointer that content could move under.
++    static constexpr bool hasMouse = false;
++    if (!hasMouse)
++        return;
++
+ #if !ENABLE(IOS_TOUCH_EVENTS)
+     if (m_mousePressed)
+         return;
+--- a/Source/WebCore/platform/graphics/skia/GraphicsContextSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/GraphicsContextSkia.cpp
+@@ -41,6 +41,8 @@
+ #include "SkiaPaintingEngine.h"
+ #include <cmath>
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
++#include <skia/core/SkBlurTypes.h>
++#include <skia/core/SkMaskFilter.h>
+ #include <skia/core/SkColorFilter.h>
+ #include <skia/core/SkImage.h>
+ #include <skia/core/SkPath.h>
+@@ -482,6 +484,25 @@
+     return nullptr;
+ }
+ 
++// Shadow of an opaque rectangle or rounded rectangle: Skia's mask blur computes corners and edges once and caches
++// them, the image filter blurs the whole area again for every tile. Everything else keeps the image filter.
++static std::optional<SkPaint> cheapShadowPaint(const GraphicsContext& context, const SkPaint& source, bool allowBlur, SkVector& offset)
++{
++    const auto& shadow = context.dropShadow();
++    if (!shadow || !shadow->color.isVisible() || context.state().shadowsIgnoreTransforms() || (!allowBlur && shadow->radius > 0))
++        return std::nullopt;
++    if (source.getAlpha() != 255 || source.getShader() || source.getColorFilter() || source.asBlendMode() != SkBlendMode::kSrcOver)
++        return std::nullopt;
++
++    offset = SkVector::Make(shadow->offset.width(), shadow->offset.height());
++    SkPaint paint;
++    paint.setAntiAlias(source.isAntiAlias());
++    paint.setColor(SkColor(shadow->color));
++    if (shadow->radius > 0)
++        paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, shadow->radius / 2.0));
++    return paint;
++}
++
+ bool GraphicsContextSkia::drawOutsetShadow(SkPaint& paint, Function<void(const SkPaint&)>&& drawFunction)
+ {
+     auto shadow = createDropShadowFilterIfNeeded(ShadowStyle::Outset);
+@@ -549,6 +570,15 @@
+ 
+ void GraphicsContextSkia::drawSkiaRect(const SkRect& boundaries, SkPaint& paint)
+ {
++    if (hasDropShadow() && m_layerStateStack.isEmpty()) {
++        SkVector offset;
++        if (auto shadowPaint = cheapShadowPaint(*this, paint, true, offset)) {
++            m_canvas.drawRect(boundaries.makeOffset(offset), *shadowPaint);
++            m_canvas.drawRect(boundaries, paint);
++            return;
++        }
++    }
++
+     bool inExtraTransparencyLayer = false;
+     if (hasDropShadow()) {
+         inExtraTransparencyLayer = drawOutsetShadow(paint, [&](const SkPaint& paint) {
+@@ -916,6 +946,15 @@
+ 
+     SkPaint paint = createFillPaint();
+     paint.setColor(SkColor(color));
++    if (hasDropShadow() && m_layerStateStack.isEmpty()) {
++        SkVector offset;
++        if (auto shadowPaint = cheapShadowPaint(*this, paint, true, offset)) {
++            m_canvas.drawRRect(SkRRect(rect).makeOffset(offset.x(), offset.y()), *shadowPaint);
++            m_canvas.drawRRect(rect, paint);
++            return;
++        }
++    }
++
+     bool inExtraTransparencyLayer = false;
+     if (hasDropShadow()) {
+         inExtraTransparencyLayer = drawOutsetShadow(paint, [&](const SkPaint& paint) {
+@@ -937,6 +976,11 @@
+ 
+     SkPaint paint = createFillPaint();
+     paint.setColor(SkColor(color));
++    SkVector offset;
++    if (auto shadowPaint = hasDropShadow() ? cheapShadowPaint(*this, paint, false, offset) : std::nullopt) {
++        m_canvas.drawDRRect(SkRRect::MakeRect(SkRect(outerRect).makeOffset(offset)), SkRRect(innerRRect).makeOffset(offset.x(), offset.y()), *shadowPaint);
++        return;
++    }
+     paint.setImageFilter(createDropShadowFilterIfNeeded(ShadowStyle::Inset));
+     m_canvas.drawDRRect(SkRRect::MakeRect(outerRect), innerRRect, paint);
+ }
+--- a/Source/WebKit/UIProcess/gtk/HardwareAccelerationManager.cpp
++++ b/Source/WebKit/UIProcess/gtk/HardwareAccelerationManager.cpp
+@@ -41,13 +41,9 @@
+     : m_canUseHardwareAcceleration(true)
+     , m_forceHardwareAcceleration(true)
+ {
+-#if !ENABLE(WEBGL)
+-    m_canUseHardwareAcceleration = false;
+-#else
+     const char* disableCompositing = getenv("WEBKIT_DISABLE_COMPOSITING_MODE");
+     if ((disableCompositing && strcmp(disableCompositing, "0")) || !AcceleratedBackingStore::checkRequirements())
+         m_canUseHardwareAcceleration = false;
+-#endif
+ 
+     const char* forceCompositing = getenv("WEBKIT_FORCE_COMPOSITING_MODE");
+     if (forceCompositing && !strcmp(forceCompositing, "0"))
+--- a/Source/WebCore/rendering/RenderBoxModelObject.cpp
++++ b/Source/WebCore/rendering/RenderBoxModelObject.cpp
+@@ -316,6 +316,10 @@
+                 return DecodingMode::Asynchronous;
+         }
+ 
++        // Scrolling does not wait for this thread, so an image that was visible before must not leave a gap in a new tile.
++        if (element() && element()->hasEverPaintedImages())
++            return DecodingMode::Synchronous;
++
+         // FIXME: Calling isVisibleInViewport() is not cheap. Find a way to make this faster.
+         return isVisibleInViewport() ? DecodingMode::Synchronous : DecodingMode::Asynchronous;
+     };
+--- a/Source/WebCore/platform/graphics/skia/SkiaPaintingEngine.cpp
++++ b/Source/WebCore/platform/graphics/skia/SkiaPaintingEngine.cpp
+@@ -180,6 +180,31 @@
+     return SkiaRecordingResult::create(WTFMove(picture), WTFMove(imageToFenceMap), recordRect, renderingMode, contentsOpaque, contentsScale);
+ }
+ 
++// Every tile waiting to be painted keeps its images decoded. Since the compositor no longer waits for painting, the main
++// thread has to, otherwise a page that scrolls faster than we paint fills the memory.
++static constexpr unsigned maximumBacklog = 8;
++static Lock s_backlogLock;
++static Condition s_backlogCondition;
++static unsigned s_backlog WTF_GUARDED_BY_LOCK(s_backlogLock);
++
++void waitForPaintingBacklog()
++{
++    Locker locker { s_backlogLock };
++    if (s_backlog <= maximumBacklog)
++        return;
++    s_backlogCondition.wait(s_backlogLock, []() WTF_REQUIRES_LOCK(s_backlogLock) {
++        return s_backlog <= maximumBacklog / 2;
++    });
++}
++
++static void changePaintingBacklog(int change)
++{
++    Locker locker { s_backlogLock };
++    s_backlog += change;
++    if (change < 0)
++        s_backlogCondition.notifyAll();
++}
++
+ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const RefPtr<SkiaRecordingResult>& recording, const IntRect& dirtyRect)
+ {
+     // ### Asynchronous rendering on worker threads ###
+@@ -190,10 +215,12 @@
+     buffer->beginPainting();
+ 
+     auto& workerPool = renderingMode == RenderingMode::Accelerated ? *m_gpuWorkerPool.get() : *m_cpuWorkerPool.get();
++    changePaintingBacklog(1);
+     workerPool.postTask([buffer = Ref { buffer }, dirtyRect, recording = RefPtr { recording }]() mutable {
+         auto* canvas = buffer->canvas();
+         if (!canvas) {
+             buffer->completePainting();
++            changePaintingBacklog(-1);
+             return;
+         }
+ 
+@@ -217,6 +244,8 @@
+         WTFEndSignpost(canvas, PaintTile);
+ 
+         buffer->completePainting();
++        recording = nullptr;
++        changePaintingBacklog(-1);
+     });
+ 
+     return buffer;
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
+@@ -56,6 +56,11 @@
+ #include <GLES2/gl2.h>
+ #endif
+ 
++namespace WebCore {
++void beginTileUpdates();
++bool hasDeferredTileUpdates();
++}
++
+ namespace WebKit {
+ using namespace WebCore;
+ 
+@@ -244,6 +249,7 @@
+     if (!m_textureMapper)
+         m_textureMapper = TextureMapper::create();
+ 
++    WebCore::beginTileUpdates();
+     m_sceneState->rootLayer().flushCompositingState(*m_textureMapper);
+     for (auto& layer : m_sceneState->committedLayers())
+         layer->flushCompositingState(*m_textureMapper);
+@@ -303,7 +309,7 @@
+     m_textureMapper->endClip();
+     m_textureMapper->endPainting();
+ 
+-    if (sceneHasRunningAnimations)
++    if (sceneHasRunningAnimations || WebCore::hasDeferredTileUpdates())
+         scheduleUpdate();
+ }
+ 
+--- a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
++++ b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+@@ -1642,6 +1642,14 @@
+ }
+ #endif // ENABLE(CONTEXT_MENUS)
+ 
++// A finger is not a mouse: compositor and GDK move the pointer to the last touch, and content scrolling below it would keep
++// changing its :hover state. A tap still sends its own motion event.
++static MonotonicTime lastTouchTime;
++static bool isPointerFollowingTouch()
++{
++    return MonotonicTime::now() - lastTouchTime < 1_s;
++}
++
+ static gboolean webkitWebViewBaseMotionNotifyEvent(GtkWidget* widget, GdkEventMotion* event)
+ {
+     WebKitWebViewBase* webViewBase = WEBKIT_WEB_VIEW_BASE(widget);
+@@ -1652,7 +1660,7 @@
+         return widgetClass->motion_notify_event ? widgetClass->motion_notify_event(widget, event) : GDK_EVENT_PROPAGATE;
+     }
+ 
+-    if (gdk_device_get_source(gdk_event_get_source_device(reinterpret_cast<GdkEvent*>(event))) == GDK_SOURCE_TOUCHSCREEN)
++    if (gdk_device_get_source(gdk_event_get_source_device(reinterpret_cast<GdkEvent*>(event))) == GDK_SOURCE_TOUCHSCREEN || isPointerFollowingTouch())
+         return GTK_WIDGET_CLASS(webkit_web_view_base_parent_class)->motion_notify_event(widget, event);
+ 
+     if (priv->pointerLockManager) {
+@@ -1683,6 +1691,10 @@
+         return GDK_EVENT_PROPAGATE;
+ #endif
+ 
++    // An enter event tells nothing a motion event would not, but the compositor also sends it for a pointer that nobody moved.
++    if (crossingEvent->type == GDK_ENTER_NOTIFY || isPointerFollowingTouch())
++        return GDK_EVENT_PROPAGATE;
++
+     // In the case of crossing events, it's very important the actual coordinates the WebProcess receives, because once the mouse leaves
+     // the web view, the WebProcess won't receive more events until the mouse enters again in the web view. So, if the coordinates of the leave
+     // event are not accurate, the WebProcess might not know the mouse left the view. This can happen because of double to integer conversion,
+@@ -1871,6 +1883,7 @@
+     if (priv->dialog)
+         return GDK_EVENT_STOP;
+ 
++    lastTouchTime = MonotonicTime::now();
+     GdkEvent* touchEvent = reinterpret_cast<GdkEvent*>(event);
+     uint32_t sequence = GPOINTER_TO_UINT(gdk_event_get_event_sequence(touchEvent));
+ 
+@@ -2243,8 +2256,11 @@
+             // Drag after long press forwards emulated mouse events (for e.g. text selection)
+             webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, x, y, modifiers, 1, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
+             webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Press, GDK_BUTTON_PRIMARY, 0, x, y, modifiers, 0, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
+-        } else
++        } else {
++            // Forget the position of the last tap for the same reason.
++            webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, -1, -1, modifiers, 0, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
+             webkitWebViewBaseSynthesizeWheelEvent(webViewBase, event, 0, 0, x, y, WheelEventPhase::Began, WheelEventPhase::NoPhase, true);
++        }
+     }
+ 
+     if (priv->isLongPressed)

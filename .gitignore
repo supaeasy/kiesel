@@ -10,3 +10,5 @@ __pycache__/
 *.tar
 *.tar.zst
 *.tgz
+# 70 MB, wird gebaut (webkit/)
+ipad/webkit/

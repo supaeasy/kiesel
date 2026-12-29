@@ -32,6 +32,11 @@ else
     install -m 755 kiesel /usr/local/bin/kiesel.neu && mv /usr/local/bin/kiesel.neu /usr/local/bin/kiesel
     # Auslagerung für grosse Webseiten, eingeschaltet in autostart.
     mkdir -p /usr/local/lib/kiesel; install -m 644 zram/*.ko /usr/local/lib/kiesel/
+    # Eigenes WebKit, wenn es gebaut wurde (webkit/LIESMICH.md). Neu anlegen statt überschreiben, der Browser benutzt es gerade.
+    if [ -e webkit/libwebkit2gtk-4.1.so.0 ]; then
+        W=/usr/local/lib/kiesel/webkit; mkdir -p $W
+        for f in webkit/*.so.0; do install -m 755 $f $W/neu; mv $W/neu $W/${f#webkit/}; done
+    fi
     # Runde Ecken im Browser, siehe rund.py. Laufende Programme behalten die alte Datei.
     W=$(readlink -f /usr/lib/libwebkit2gtk-4.1.so.0)
     python3 rund.py "$W" "$W.neu" && chmod 755 "$W.neu" && mv "$W.neu" "$W" || echo "Runde Ecken bleiben teils grau." >&2
