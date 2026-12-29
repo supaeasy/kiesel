@@ -1,3 +1,440 @@
+--- a/Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.h
++++ b/Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.h
+@@ -64,6 +64,7 @@
+ #endif
+     virtual void realize() { };
+     virtual void unrealize() { };
++    virtual void willHide() { };
+     virtual int renderHostFileDescriptor() { return -1; }
+     virtual RendererBufferFormat bufferFormat() const { return { }; }
+     virtual RefPtr<WebCore::NativeImage> bufferAsNativeImageForTesting() const = 0;
+--- a/Source/WebKit/UIProcess/gtk/AcceleratedBackingStoreDMABuf.cpp
++++ b/Source/WebKit/UIProcess/gtk/AcceleratedBackingStoreDMABuf.cpp
+@@ -73,8 +73,206 @@
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+ #endif
+ 
++#include <gdk/gdkwayland.h>
++#include <wayland-client.h>
++extern "C" {
++IGNORE_CLANG_WARNINGS_BEGIN("missing-variable-declarations")
++#include "kiesel-linux-dmabuf-client.h"
++#include "kiesel-linux-dmabuf-code.h"
++IGNORE_CLANG_WARNINGS_END
++}
++
++typedef struct _WebKitWebViewBase WebKitWebViewBase;
++// Where the page may be shown without GTK: position in the toplevel window, or empty.
++WebCore::IntRect webkitWebViewBaseDirectPresentationRect(WebKitWebViewBase*);
++void webkitWebViewBaseDidPresentDirectly(WebKitWebViewBase*);
++
+ namespace WebKit {
+ 
++static struct {
++    bool initialized;
++    struct wl_compositor* compositor;
++    struct wl_subcompositor* subcompositor;
++    struct zwp_linux_dmabuf_v1* dmabuf;
++} wayland;
++
++static bool initializeWaylandIfNeeded()
++{
++    if (!wayland.initialized) {
++        wayland.initialized = true;
++        const char* direct = getenv("KIESEL_DIREKT");
++        auto* display = gdk_display_get_default();
++        if ((direct && !strcmp(direct, "0")) || !GDK_IS_WAYLAND_DISPLAY(display))
++            return false;
++        auto* wlDisplay = gdk_wayland_display_get_wl_display(display);
++        auto* queue = wl_display_create_queue(wlDisplay);
++        auto* wrapper = static_cast<struct wl_display*>(wl_proxy_create_wrapper(wlDisplay));
++        wl_proxy_set_queue(reinterpret_cast<struct wl_proxy*>(wrapper), queue);
++        auto* registry = wl_display_get_registry(wrapper);
++        wl_proxy_wrapper_destroy(wrapper);
++        static const struct wl_registry_listener listener = {
++            [](void*, struct wl_registry* registry, uint32_t name, const char* interface, uint32_t version) {
++                if (!strcmp(interface, "wl_subcompositor"))
++                    wayland.subcompositor = static_cast<struct wl_subcompositor*>(wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
++                else if (!strcmp(interface, "zwp_linux_dmabuf_v1") && version >= 3)
++                    wayland.dmabuf = static_cast<struct zwp_linux_dmabuf_v1*>(wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 3));
++            },
++            [](void*, struct wl_registry*, uint32_t) { }
++        };
++        wl_registry_add_listener(registry, &listener, nullptr);
++        wl_display_roundtrip_queue(wlDisplay, queue);
++        // The objects report to GTK's main loop from here on.
++        for (auto* proxy : { reinterpret_cast<struct wl_proxy*>(wayland.subcompositor), reinterpret_cast<struct wl_proxy*>(wayland.dmabuf) }) {
++            if (proxy)
++                wl_proxy_set_queue(proxy, nullptr);
++        }
++        wl_registry_destroy(registry);
++        wl_event_queue_destroy(queue);
++        wayland.compositor = gdk_wayland_display_get_wl_compositor(display);
++    }
++    return wayland.compositor && wayland.subcompositor && wayland.dmabuf;
++}
++
++void AcceleratedBackingStoreDMABuf::Buffer::createWaylandBuffer(int fd, uint32_t offset, uint32_t stride, uint32_t format, uint64_t modifier)
++{
++    if (!initializeWaylandIfNeeded())
++        return;
++    m_wlParams = zwp_linux_dmabuf_v1_create_params(wayland.dmabuf);
++    static const struct zwp_linux_buffer_params_v1_listener paramsListener = {
++        [](void* data, struct zwp_linux_buffer_params_v1* params, struct wl_buffer* wlBuffer) {
++            auto& buffer = *static_cast<Buffer*>(data);
++            static const struct wl_buffer_listener bufferListener = {
++                [](void* data, struct wl_buffer*) {
++                    auto& buffer = *static_cast<Buffer*>(data);
++                    buffer.m_isShownByCompositor = false;
++                    if (!buffer.m_isCommitted)
++                        buffer.release();
++                }
++            };
++            buffer.m_wlBuffer = wlBuffer;
++            wl_buffer_add_listener(wlBuffer, &bufferListener, &buffer);
++            zwp_linux_buffer_params_v1_destroy(params);
++            buffer.m_wlParams = nullptr;
++        },
++        [](void* data, struct zwp_linux_buffer_params_v1* params) {
++            WTFLogAlways("Direct presentation: compositor rejects the page's buffer");
++            zwp_linux_buffer_params_v1_destroy(params);
++            static_cast<Buffer*>(data)->m_wlParams = nullptr;
++        }
++    };
++    zwp_linux_buffer_params_v1_add_listener(m_wlParams, &paramsListener, this);
++    zwp_linux_buffer_params_v1_add(m_wlParams, fd, 0, offset, stride, modifier >> 32, modifier & 0xffffffff);
++    zwp_linux_buffer_params_v1_create(m_wlParams, m_size.width(), m_size.height(), format, 0);
++}
++
++void AcceleratedBackingStoreDMABuf::Buffer::destroyWaylandBuffer()
++{
++    if (m_wlParams)
++        zwp_linux_buffer_params_v1_destroy(std::exchange(m_wlParams, nullptr));
++    if (m_wlBuffer)
++        wl_buffer_destroy(std::exchange(m_wlBuffer, nullptr));
++}
++
++// Not the current frame any more: the web process gets it back, at the latest when the compositor is done with it.
++void AcceleratedBackingStoreDMABuf::Buffer::retire()
++{
++    m_isCommitted = false;
++    if (!m_isShownByCompositor)
++        release();
++}
++
++void AcceleratedBackingStoreDMABuf::hideDirectSurface()
++{
++    if (m_directFrameCallback) {
++        wl_callback_destroy(std::exchange(m_directFrameCallback, nullptr));
++        frameDone();
++    }
++    if (!m_directIsVisible)
++        return;
++    m_directIsVisible = false;
++    // Together with GTK's next frame, so that there is no gap.
++    wl_subsurface_set_sync(m_directSubsurface);
++    wl_surface_attach(m_directSurface, nullptr, 0, 0);
++    wl_surface_commit(m_directSurface);
++}
++
++bool AcceleratedBackingStoreDMABuf::presentDirectlyIfPossible()
++{
++    RefPtr webPage = m_webPage.get();
++    if (!webPage || m_fenceMonitor.hasFileDescriptor())
++        return false;
++    auto* viewWidget = webPage->viewWidget();
++    auto* webViewBase = reinterpret_cast<WebKitWebViewBase*>(viewWidget);
++    auto rect = webkitWebViewBaseDirectPresentationRect(webViewBase);
++    RefPtr<Buffer> buffer = m_pendingBuffer ? m_pendingBuffer : m_committedBuffer;
++    if (rect.isEmpty() || !buffer || !buffer->m_wlBuffer || buffer->size() != rect.size())
++        return false;
++
++    auto* parent = gdk_wayland_window_get_wl_surface(gtk_widget_get_window(gtk_widget_get_toplevel(viewWidget)));
++    if (!parent)
++        return false;
++    if (m_directSurface && m_directParent != parent) {
++        hideDirectSurface();
++        wl_subsurface_destroy(std::exchange(m_directSubsurface, nullptr));
++        wl_surface_destroy(std::exchange(m_directSurface, nullptr));
++    }
++    if (!m_directSurface) {
++        m_directParent = parent;
++        m_directSurface = wl_compositor_create_surface(wayland.compositor);
++        m_directSubsurface = wl_subcompositor_get_subsurface(wayland.subcompositor, m_directSurface, parent);
++        // Touches belong to the window below.
++        auto* nothing = wl_compositor_create_region(wayland.compositor);
++        wl_surface_set_input_region(m_directSurface, nothing);
++        wl_region_destroy(nothing);
++        // The web process renders with OpenGL's origin at the bottom.
++        wl_surface_set_buffer_transform(m_directSurface, WL_OUTPUT_TRANSFORM_FLIPPED_180);
++        m_directRect = { };
++    }
++    if (m_directRect != rect) {
++        // The position counts from the window's next frame on, GTK shows the page until then.
++        m_directRect = rect;
++        wl_subsurface_set_position(m_directSubsurface, rect.x(), rect.y());
++        auto* all = wl_compositor_create_region(wayland.compositor);
++        wl_region_add(all, 0, 0, rect.width(), rect.height());
++        wl_surface_set_opaque_region(m_directSurface, all);
++        wl_region_destroy(all);
++        gtk_widget_queue_draw(viewWidget);
++        return false;
++    }
++
++    bool isNewFrame = buffer == m_pendingBuffer;
++    if (!isNewFrame && m_directIsVisible)
++        return true;
++    if (!m_directIsVisible)
++        wl_subsurface_set_desync(m_directSubsurface);
++    wl_surface_attach(m_directSurface, buffer->m_wlBuffer, 0, 0);
++    wl_surface_damage(m_directSurface, 0, 0, rect.width(), rect.height());
++    buffer->m_isShownByCompositor = true;
++    if (isNewFrame) {
++        if (m_committedBuffer)
++            m_committedBuffer->retire();
++        m_committedBuffer = WTFMove(m_pendingBuffer);
++        m_committedBuffer->m_isCommitted = true;
++        m_pendingDamageRegion = { };
++        static const struct wl_callback_listener frameListener = {
++            [](void* data, struct wl_callback* callback, uint32_t) {
++                auto& store = *static_cast<AcceleratedBackingStoreDMABuf*>(data);
++                wl_callback_destroy(callback);
++                store.m_directFrameCallback = nullptr;
++                store.frameDone();
++            }
++        };
++        m_directFrameCallback = wl_surface_frame(m_directSurface);
++        wl_callback_add_listener(m_directFrameCallback, &frameListener, this);
++    }
++    m_directIsVisible = true;
++    wl_surface_commit(m_directSurface);
++    wl_display_flush(gdk_wayland_display_get_wl_display(gdk_display_get_default()));
++    if (isNewFrame)
++        webkitWebViewBaseDidPresentDirectly(webViewBase);
++    return true;
++}
++
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(AcceleratedBackingStoreDMABuf);
+ 
+ OptionSet<RendererBufferTransportMode> AcceleratedBackingStoreDMABuf::rendererBufferTransportMode()
+@@ -173,6 +371,8 @@
+ AcceleratedBackingStoreDMABuf::AcceleratedBackingStoreDMABuf(WebPageProxy& webPage)
+     : AcceleratedBackingStore(webPage)
+     , m_fenceMonitor([this] {
++        if (presentDirectlyIfPossible())
++            return;
+         if (m_webPage)
+             gtk_widget_queue_draw(m_webPage->viewWidget());
+     })
+@@ -182,6 +382,12 @@
+ 
+ AcceleratedBackingStoreDMABuf::~AcceleratedBackingStoreDMABuf()
+ {
++    if (m_directFrameCallback)
++        wl_callback_destroy(m_directFrameCallback);
++    if (m_directSubsurface)
++        wl_subsurface_destroy(m_directSubsurface);
++    if (m_directSurface)
++        wl_surface_destroy(m_directSurface);
+     if (m_surfaceID) {
+         if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get())
+             legacyMainFrameProcess->removeMessageReceiver(Messages::AcceleratedBackingStoreDMABuf::messageReceiverName(), m_surfaceID);
+@@ -402,7 +608,12 @@
+         return nullptr;
+     }
+ 
+-    return adoptRef(*new BufferEGLImage(webPage, id, surfaceID, size, usage, format, WTFMove(fds), modifier, image));
++    int fd = planeCount == 1 ? fds[0].value() : -1;
++    auto offset = offsets[0], stride = strides[0];
++    auto buffer = adoptRef(*new BufferEGLImage(webPage, id, surfaceID, size, usage, format, WTFMove(fds), modifier, image));
++    if (fd >= 0)
++        buffer->createWaylandBuffer(fd, offset, stride, format, modifier);
++    return buffer;
+ }
+ 
+ AcceleratedBackingStoreDMABuf::BufferEGLImage::BufferEGLImage(WebPageProxy& webPage, uint64_t id, uint64_t surfaceID, const WebCore::IntSize& size, DMABufRendererBufferFormat::Usage usage, uint32_t format, Vector<UnixFileDescriptor>&& fds, uint64_t modifier, EGLImage image)
+@@ -685,6 +896,7 @@
+ 
+ void AcceleratedBackingStoreDMABuf::unrealize()
+ {
++    hideDirectSurface();
+     if (m_gdkGLContext) {
+         gdk_gl_context_make_current(m_gdkGLContext.get());
+         m_committedBuffer = nullptr;
+@@ -757,9 +969,10 @@
+     m_pendingDamageRegion = { };
+ 
+     if (m_committedBuffer)
+-        m_committedBuffer->release();
++        m_committedBuffer->retire();
+ 
+     m_committedBuffer = WTFMove(m_pendingBuffer);
++    m_committedBuffer->m_isCommitted = true;
+     return true;
+ }
+ 
+@@ -779,13 +992,29 @@
+ #else
+ bool AcceleratedBackingStoreDMABuf::paint(cairo_t* cr, const WebCore::IntRect& clipRect)
+ {
++    bool wasVisible = m_directIsVisible;
++    if (m_directIsVisible && webkitWebViewBaseDirectPresentationRect(reinterpret_cast<WebKitWebViewBase*>(m_webPage->viewWidget())) == m_directRect
++        && (!m_pendingBuffer || m_fenceMonitor.hasFileDescriptor() || presentDirectlyIfPossible()))
++        return false; // The page lies above this window.
++    if (wasVisible)
++        hideDirectSurface();
++
+     bool didSwapBuffers = swapBuffersIfNeeded();
+     if (!m_committedBuffer)
+         return false;
+ 
++    if (m_committedBuffer->type() == Buffer::Type::EglImage && !m_committedBuffer->textureID()) {
++        // So far it was only shown directly.
++        ensureGLContext();
++        gdk_gl_context_make_current(m_gdkGLContext.get());
++        m_committedBuffer->didUpdateContents(nullptr, { });
++    }
+     m_committedBuffer->paint(cr, clipRect);
+     if (didSwapBuffers)
+         frameDone();
++    // From here on the page can go its own way (again).
++    if (!wasVisible && !m_pendingBuffer)
++        presentDirectlyIfPossible();
+ 
+     return didSwapBuffers;
+ }
+--- a/Source/WebKit/UIProcess/gtk/AcceleratedBackingStoreDMABuf.h
++++ b/Source/WebKit/UIProcess/gtk/AcceleratedBackingStoreDMABuf.h
+@@ -30,6 +30,7 @@
+ #include "FenceMonitor.h"
+ #include "MessageReceiver.h"
+ #include "RendererBufferFormat.h"
++#include <WebCore/IntRect.h>
+ #include <WebCore/IntSize.h>
+ #include <WebCore/RefPtrCairo.h>
+ #include <WebCore/Region.h>
+@@ -42,6 +43,11 @@
+ #include <wtf/unix/UnixFileDescriptor.h>
+ 
+ typedef void *EGLImage;
++struct wl_buffer;
++struct wl_callback;
++struct wl_subsurface;
++struct wl_surface;
++struct zwp_linux_buffer_params_v1;
+ 
+ #if USE(GBM)
+ struct gbm_bo;
+@@ -93,6 +99,11 @@
+     void ensureGLContext();
+     bool swapBuffersIfNeeded();
+ 
++    // Direct presentation: the page's buffers go to the compositor in a subsurface of their own, GTK does not paint them.
++    bool presentDirectlyIfPossible();
++    void hideDirectSurface();
++    void willHide() override { hideDirectSurface(); }
++
+ #if USE(GTK4)
+     bool snapshot(GtkSnapshot*) override;
+ #else
+@@ -105,7 +116,7 @@
+ 
+     class Buffer : public RefCounted<Buffer> {
+     public:
+-        virtual ~Buffer() = default;
++        virtual ~Buffer() { destroyWaylandBuffer(); }
+ 
+         enum class Type {
+ #if GTK_CHECK_VERSION(4, 13, 4)
+@@ -141,6 +152,15 @@
+ #endif
+         void didRelease() const;
+ 
++        void createWaylandBuffer(int fd, uint32_t offset, uint32_t stride, uint32_t format, uint64_t modifier);
++        void destroyWaylandBuffer();
++        void retire();
++        const WebCore::IntSize& size() const { return m_size; }
++        struct wl_buffer* m_wlBuffer { nullptr };
++        struct zwp_linux_buffer_params_v1* m_wlParams { nullptr };
++        bool m_isShownByCompositor { false };
++        bool m_isCommitted { false };
++
+     protected:
+         Buffer(WebPageProxy&, uint64_t id, uint64_t surfaceID, const WebCore::IntSize&, DMABufRendererBufferFormat::Usage);
+ 
+@@ -253,6 +273,12 @@
+     RefPtr<Buffer> m_committedBuffer;
+     WebCore::Region m_pendingDamageRegion;
+     HashMap<uint64_t, RefPtr<Buffer>> m_buffers;
++    struct wl_surface* m_directSurface { nullptr };
++    struct wl_subsurface* m_directSubsurface { nullptr };
++    struct wl_callback* m_directFrameCallback { nullptr };
++    struct wl_surface* m_directParent { nullptr };
++    WebCore::IntRect m_directRect;
++    bool m_directIsVisible { false };
+ };
+ 
+ } // namespace WebKit
+--- a/Source/WebCore/platform/graphics/BitmapImageDescriptor.cpp
++++ b/Source/WebCore/platform/graphics/BitmapImageDescriptor.cpp
+@@ -115,6 +115,8 @@
+     auto decoder = m_source.decoderIfExists();
+     if (decoder && m_source.frames().isEmpty())
+         size = decoder->size();
++    else if (decoder && !m_cachedFlags.contains(CachedFlag::Size) && m_source.primaryFrameIndex() < m_source.frames().size() && m_source.frames()[m_source.primaryFrameIndex()].decodingOptions().hasSizeForDrawing())
++        size = decoder->frameSizeAtIndex(m_source.primaryFrameIndex(), SubsamplingLevel::Default); // The frame was decoded smaller than the image is.
+     else
+ #endif
+         size = primaryImageFrameMetadata(m_size, CachedFlag::Size, &ImageFrame::size, SubsamplingLevel::Default);
+--- a/Source/WebCore/platform/graphics/BitmapImageSource.cpp
++++ b/Source/WebCore/platform/graphics/BitmapImageSource.cpp
+@@ -471,6 +471,10 @@
+ 
+     destroyNativeImageAtIndex(index);
+ 
++    // Remember the size we got, not the one that was asked for: decoders choose from a few sizes or ignore the wish.
++    auto fullSize = m_decoder->frameSizeAtIndex(index, subsamplingLevel);
++    auto optionsOfResult = nativeImage->size() == fullSize ? DecodingOptions(options.decodingMode()) : DecodingOptions(options.decodingMode(), nativeImage->size());
++
+     // Do not cache NativeImage if adding its frameByes to MemoryCache will cause numerical overflow.
+     auto frameBytes = nativeImage->size().unclampedArea() * sizeof(uint32_t);
+     if (!isInBounds<unsigned>(frameBytes + m_decodedSize))
+@@ -479,7 +483,7 @@
+     auto& frame = m_frames[index];
+     frame.m_nativeImage = WTFMove(nativeImage);
+ 
+-    cacheMetadataAtIndex(index, subsamplingLevel, options);
++    cacheMetadataAtIndex(index, subsamplingLevel, optionsOfResult);
+     decodedSizeIncreased(frame.frameBytes());
+ }
+ 
+@@ -563,13 +567,13 @@
+     }
+ 
+     if (!isCompatibleWithOptionsAtIndex(index, subsamplingLevel, options)) {
+-        PlatformImagePtr platformImage = m_decoder->createFrameImageAtIndex(index, subsamplingLevel, DecodingMode::Synchronous);
++        PlatformImagePtr platformImage = m_decoder->createFrameImageAtIndex(index, subsamplingLevel, options);
+ 
+         RefPtr nativeImage = NativeImage::create(WTFMove(platformImage));
+         if (!nativeImage)
+             return makeUnexpected(DecodingStatus::Invalid);
+ 
+-        cacheNativeImageAtIndex(index, subsamplingLevel, DecodingMode::Synchronous, nativeImage.releaseNonNull());
++        cacheNativeImageAtIndex(index, subsamplingLevel, { DecodingMode::Synchronous, options.sizeForDrawing() }, nativeImage.releaseNonNull());
+     }
+ 
+     if (RefPtr nativeImage = frameAtIndex(index).nativeImage())
+@@ -606,6 +610,10 @@
+ 
+ Expected<Ref<NativeImage>, DecodingStatus> BitmapImageSource::currentNativeImageForDrawing(SubsamplingLevel subsamplingLevel, const DecodingOptions& options)
+ {
++    // Each piece that arrives would be decoded and painted again. Wait for the whole picture.
++    if (options.decodingMode() == DecodingMode::Asynchronous && !isAnimated() && encodedDataStatus() < EncodedDataStatus::Complete)
++        return makeUnexpected(DecodingStatus::Invalid);
++
+     startAnimation(subsamplingLevel, options);
+ 
+     auto effectiveOptions = options;
 --- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStore.cpp
 +++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStore.cpp
 @@ -25,6 +25,7 @@
@@ -8,7 +445,7 @@
  #include <wtf/SystemTracing.h>
  
  namespace WebCore {
-@@ -49,8 +50,10 @@
+@@ -49,8 +50,19 @@
  
  void CoordinatedBackingStore::processPendingUpdates(TextureMapper& textureMapper)
  {
@@ -17,9 +454,28 @@
      for (auto& tile : m_tiles.values())
 -        tile.processPendingUpdates(textureMapper);
 +        tile.processPendingUpdates(textureMapper, mayDefer);
++}
++
++// A tile that shows nothing yet, in a layer that shows something.
++bool CoordinatedBackingStore::mayAppearLate(uint32_t tileID) const
++{
++    auto it = m_tiles.find(tileID);
++    if (it != m_tiles.end() && it->value.canBePainted())
++        return false;
++    return std::ranges::any_of(m_tiles.values(), [](auto& tile) { return tile.canBePainted(); });
  }
  
  void CoordinatedBackingStore::resize(const FloatSize& size, float scale)
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStore.h
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStore.h
+@@ -44,6 +44,7 @@
+     void updateTile(uint32_t tileID, const IntRect&, const IntRect&, RefPtr<CoordinatedTileBuffer>&&, const IntPoint&);
+ 
+     void processPendingUpdates(TextureMapper&);
++    bool mayAppearLate(uint32_t tileID) const;
+ 
+     void paintToTextureMapper(TextureMapper&, const FloatRect&, const TransformationMatrix&, float) override;
+     void drawBorder(TextureMapper&, const Color&, float borderWidth, const FloatRect&, const TransformationMatrix&) override;
 --- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreProxy.cpp
 +++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreProxy.cpp
 @@ -136,7 +136,7 @@
@@ -31,7 +487,7 @@
          createOrDestroyTiles(visibleRect, contentsRect, coverAreaMultiplier, tilesToCreate, tilesToRemove);
      }
  
-@@ -414,7 +414,8 @@
+@@ -414,13 +414,25 @@
      // The keep rect is an inflated version of the cover rect, inflated in tile dimensions.
      keepRect.unite(coverRect);
      keepRect.inflateX(m_tileSize.width() / 2);
@@ -41,6 +497,33 @@
      keepRect.intersect(m_contentsRect);
  
      ASSERT(coverRect.isEmpty() || keepRect.contains(coverRect));
+     return { WTFMove(coverRect), WTFMove(keepRect) };
+ }
+ 
++bool CoordinatedBackingStoreProxy::pendingUpdateIsPainted(const Function<bool(uint32_t tileID)>& mayAppearLate)
++{
++    Locker locker { m_update.lock };
++    auto now = MonotonicTime::now();
++    for (const auto& update : m_update.pending.tilesToUpdate()) {
++        if (!mayAppearLate(update.tileID) && !update.buffer->waitUntilPaintingComplete(now))
++            return false;
++    }
++    return true;
++}
++
+ CoordinatedBackingStoreProxy::Update CoordinatedBackingStoreProxy::takePendingUpdate()
+ {
+     Locker locker { m_update.lock };
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreProxy.h
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreProxy.h
+@@ -81,6 +81,7 @@
+     };
+     OptionSet<UpdateResult> updateIfNeeded(const IntRect& unscaledVisibleRect, const IntRect& unscaledContentsRect, bool shouldCreateAndDestroyTiles, const Vector<IntRect, 1>&, CoordinatedPlatformLayer&);
+     Update takePendingUpdate();
++    bool pendingUpdateIsPainted(const Function<bool(uint32_t tileID)>& mayAppearLate);
+ 
+     void waitUntilPaintingComplete();
+ 
 --- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreTile.cpp
 +++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedBackingStoreTile.cpp
 @@ -29,6 +29,30 @@
@@ -51,7 +534,7 @@
 +// were not visible yet, the rest follows with the next frames. Tiles already on screen always change together, otherwise
 +// old and new content would be mixed. After a while we do wait, so that painting cannot fall behind without bounds.
 +static constexpr Seconds tileUpdateBudget { 8_ms };
-+static constexpr Seconds maximumTileDelay { 300_ms };
++static constexpr Seconds maximumTileDelay { 1_s };
 +static thread_local MonotonicTime s_deferredSince;
 +static thread_local MonotonicTime s_tileDeadline;
 +static thread_local bool s_didUpdateTile;
@@ -127,7 +610,39 @@
  
 --- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.cpp
 +++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.cpp
-@@ -705,8 +705,13 @@
+@@ -162,6 +162,7 @@
+ 
+     m_position = WTFMove(position);
+     m_pendingChanges.add(Change::Position);
++    m_changedByScrolling.remove(Change::Position);
+     notifyCompositionRequired();
+ }
+ 
+@@ -173,6 +174,7 @@
+ 
+     m_position = position;
+     m_pendingChanges.add(Change::Position);
++    m_changedByScrolling.add(Change::Position);
+     notifyCompositionRequired();
+ }
+ 
+@@ -205,6 +207,7 @@
+         return;
+ 
+     m_boundsOrigin = origin;
++    m_changedByScrolling.remove(Change::BoundsOrigin);
+     m_pendingChanges.add(Change::BoundsOrigin);
+     notifyCompositionRequired();
+ }
+@@ -216,6 +219,7 @@
+         return;
+ 
+     m_boundsOrigin = origin;
++    m_changedByScrolling.add(Change::BoundsOrigin);
+     m_pendingChanges.add(Change::BoundsOrigin);
+     notifyCompositionRequired();
+ }
+@@ -705,8 +709,13 @@
      return !hasOpacityZeroFilter;
  }
  
@@ -141,6 +656,122 @@
      Locker locker { m_lock };
      if (!m_backingStoreProxy)
          return;
+@@ -716,7 +725,15 @@
+         return;
+ 
+     IntRect contentsRect(IntPoint::zero(), IntSize(m_size));
+-    auto updateResult = m_backingStoreProxy->updateIfNeeded(m_transformedVisibleRectIncludingFuture, contentsRect, m_pendingTilesCreation || m_needsTilesUpdate, m_dirtyRegion, *this);
++    OptionSet<CoordinatedBackingStoreProxy::UpdateResult> updateResult;
++    {
++        // Recording the page can take long, and scrolling needs the lock for every frame. Only this thread changes what is
++        // used here, and the compositor keeps the old state until all is committed.
++        bool shouldCreateAndDestroyTiles = m_pendingTilesCreation || m_needsTilesUpdate;
++        auto visibleRect = m_transformedVisibleRectIncludingFuture;
++        DropLockForScope unlocked { locker };
++        updateResult = m_backingStoreProxy->updateIfNeeded(visibleRect, contentsRect, shouldCreateAndDestroyTiles, m_dirtyRegion, *this);
++    }
+     m_needsTilesUpdate = false;
+     m_dirtyRegion.clear();
+     if (m_animatedBackingStoreClient)
+@@ -844,10 +861,35 @@
+         m_backingStoreProxy->waitUntilPaintingComplete();
+ }
+ 
++bool CoordinatedPlatformLayer::visibleUpdatesArePainted()
++{
++    ASSERT(!isMainThread());
++    Locker locker { m_lock };
++    return !m_backingStoreProxy || m_backingStoreProxy->pendingUpdateIsPainted([this](uint32_t tileID) {
++        return m_backingStore && m_backingStore->mayAppearLate(tileID);
++    });
++}
++
++// Moves what the scrolling thread moved and leaves all changes of the main thread for later.
++void CoordinatedPlatformLayer::flushScrollingOnly(TextureMapper& textureMapper)
++{
++    ASSERT(!isMainThread());
++    Locker locker { m_lock };
++    if (!m_target)
++        return;
++    if (m_changedByScrolling.contains(Change::Position))
++        m_target->setPosition(m_position);
++    if (m_changedByScrolling.contains(Change::BoundsOrigin))
++        m_target->setBoundsOrigin(m_boundsOrigin);
++    if (m_backingStore)
++        m_backingStore->processPendingUpdates(textureMapper);
++}
++
+ void CoordinatedPlatformLayer::flushCompositingState(TextureMapper& textureMapper)
+ {
+     ASSERT(!isMainThread());
+     Locker locker { m_lock };
++    m_changedByScrolling = { };
+     if (m_pendingChanges.isEmpty() && !m_backingStoreProxy)
+         return;
+ 
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.h
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.h
+@@ -179,6 +179,8 @@
+     void updateBackingStore();
+ 
+     void flushCompositingState(TextureMapper&);
++    bool visibleUpdatesArePainted();
++    void flushScrollingOnly(TextureMapper&);
+ 
+     bool hasPendingTilesCreation() const { return m_pendingTilesCreation; }
+     bool isCompositionRequiredOrOngoing() const;
+@@ -253,6 +255,7 @@
+ #endif
+ 
+     Lock m_lock;
++    OptionSet<Change> m_changedByScrolling WTF_GUARDED_BY_LOCK(m_lock);
+     OptionSet<Change> m_pendingChanges WTF_GUARDED_BY_LOCK(m_lock);
+     FloatPoint m_position WTF_GUARDED_BY_LOCK(m_lock);
+     FloatPoint3D m_anchorPoint WTF_GUARDED_BY_LOCK(m_lock) { 0.5f, 0.5f, 0 };
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/CoordinatedSceneState.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/CoordinatedSceneState.cpp
+@@ -100,6 +100,20 @@
+     return m_committedLayers;
+ }
+ 
++bool CoordinatedSceneState::isReadyToShow()
++{
++    ASSERT(!isMainRunLoop());
++    if (m_isBeingChanged)
++        return false;
++
++    Locker pendingLayersLock { m_pendingLayersLock };
++    for (auto& layer : m_pendingLayers.isEmpty() ? m_committedLayers : m_pendingLayers) {
++        if (!layer->visibleUpdatesArePainted())
++            return false;
++    }
++    return true;
++}
++
+ void CoordinatedSceneState::invalidateCommittedLayers()
+ {
+     ASSERT(!isMainRunLoop());
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/CoordinatedSceneState.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/CoordinatedSceneState.h
+@@ -57,6 +57,10 @@
+ 
+     const HashSet<Ref<WebCore::CoordinatedPlatformLayer>>& committedLayers();
+     void invalidateCommittedLayers();
++    // What is on screen now, without taking over what the main thread committed since.
++    const HashSet<Ref<WebCore::CoordinatedPlatformLayer>>& layersOnScreen() const { return m_committedLayers; }
++    bool isReadyToShow();
++    void setIsBeingChanged(bool isBeingChanged) { m_isBeingChanged = isBeingChanged; }
+ 
+ #if !HAVE(DISPLAY_LINK)
+     bool layersDidChange() const { return m_didChangeLayers; }
+@@ -72,6 +76,7 @@
+     Lock m_pendingLayersLock;
+     HashSet<Ref<WebCore::CoordinatedPlatformLayer>> m_pendingLayers WTF_GUARDED_BY_LOCK(m_pendingLayersLock);
+     std::atomic<bool> m_didChangeLayers { false };
++    std::atomic<bool> m_isBeingChanged { false };
+     HashSet<Ref<WebCore::CoordinatedPlatformLayer>> m_committedLayers;
+ };
+ 
 --- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedTileBuffer.cpp
 +++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedTileBuffer.cpp
 @@ -116,6 +116,14 @@
@@ -191,6 +822,608 @@
          innerElementInDocument = nullptr;
  
      // Check to see if the hovered Element has changed.
+--- a/Source/WebCore/dom/EventDispatcher.cpp
++++ b/Source/WebCore/dom/EventDispatcher.cpp
+@@ -1,396 +1,274 @@
+ /*
+- * Copyright (C) 2011, 2014-2015 Apple Inc. All rights reserved.
++ * Copyright (C) 1999 Lars Knoll (knoll@kde.org)
++ *           (C) 1999 Antti Koivisto (koivisto@kde.org)
++ *           (C) 2001 Dirk Mueller (mueller@kde.org)
++ * Copyright (C) 2004-2022 Apple Inc. All rights reserved.
++ * Copyright (C) 2008 Nokia Corporation and/or its subsidiary(-ies)
++ * Copyright (C) 2009 Torch Mobile Inc. All rights reserved. (http://www.torchmobile.com/)
++ * Copyright (C) 2010, 2011, 2012, 2013 Google Inc. All rights reserved.
+  *
+- * Redistribution and use in source and binary forms, with or without
+- * modification, are permitted provided that the following conditions
+- * are met:
+- * 1. Redistributions of source code must retain the above copyright
+- *    notice, this list of conditions and the following disclaimer.
+- * 2. Redistributions in binary form must reproduce the above copyright
+- *    notice, this list of conditions and the following disclaimer in the
+- *    documentation and/or other materials provided with the distribution.
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Library General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
+  *
+- * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+- * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+- * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+- * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+- * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+- * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+- * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+- * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+- * THE POSSIBILITY OF SUCH DAMAGE.
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Library General Public License for more details.
++ *
++ * You should have received a copy of the GNU Library General Public License
++ * along with this library; see the file COPYING.LIB.  If not, write to
++ * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
++ * Boston, MA 02110-1301, USA.
+  */
+ 
+ #include "config.h"
+ #include "EventDispatcher.h"
+ 
+-#include "EventDispatcherMessages.h"
+-#include "MomentumEventDispatcher.h"
+-#include "WebEventConversion.h"
+-#include "WebPage.h"
+-#include "WebPageProxyMessages.h"
+-#include "WebProcess.h"
+-#include "WebProcessProxyMessages.h"
+-#include "WebTouchEvent.h"
+-#include "WebWheelEvent.h"
+-#include <WebCore/DisplayUpdate.h>
+-#include <WebCore/HandleUserInputEventResult.h>
+-#include <WebCore/Page.h>
+-#include <WebCore/WheelEventTestMonitor.h>
+-#include <wtf/MainThread.h>
+-#include <wtf/RunLoop.h>
+-#include <wtf/SystemTracing.h>
+-
+-#if ENABLE(ASYNC_SCROLLING)
+-#include <WebCore/AsyncScrollingCoordinator.h>
+-#endif
+-
+-#include <WebCore/DisplayRefreshMonitorManager.h>
++#include "CompositionEvent.h"
++#include "DocumentInlines.h"
++#include "EventContext.h"
++#include "EventNames.h"
++#include "EventPath.h"
++#include "FrameDestructionObserverInlines.h"
++#include "FrameLoader.h"
++#include "HTMLInputElement.h"
++#include "InputEvent.h"
++#include "KeyboardEvent.h"
++#include "LocalFrame.h"
++#include "LocalFrameView.h"
++#include "Logging.h"
++#include "MouseEvent.h"
++#include "ScopedEventQueue.h"
++#include "ScriptDisallowedScope.h"
++#include "ShadowRoot.h"
++#include "TextEvent.h"
++#include "TouchEvent.h"
++#include <wtf/text/TextStream.h>
++
++namespace WebCore {
++
++void EventDispatcher::dispatchScopedEvent(Node& node, Event& event)
++{
++    // Need to set the target here so the scoped event queue knows which node to dispatch to.
++    RefPtr target = EventPath::eventTargetRespectingTargetRules(node);
++    ASSERT(target);
++    event.setTarget(target.copyRef());
++    ScopedEventQueue::singleton().enqueueEvent({ event, *target });
++}
+ 
+-#if ENABLE(IOS_TOUCH_EVENTS)
+-#include <WebCore/RemoteUserInputEventData.h>
+-#endif
++static void callDefaultEventHandlersInBubblingOrder(Event& event, const EventPath& path)
++{
++    if (path.isEmpty())
++        return;
+ 
+-#if ENABLE(SCROLLING_THREAD)
+-#include <WebCore/ScrollingThread.h>
+-#include <WebCore/ScrollingTreeNode.h>
+-#include <WebCore/ThreadedScrollingTree.h>
+-#endif
++    // Non-bubbling events call only one default event handler, the one for the target.
++    Ref rootNode { *path.contextAt(0).node() };
++    rootNode->defaultEventHandler(event);
+ 
+-namespace WebKit {
+-using namespace WebCore;
++    if (event.defaultHandled() || !event.bubbles() || event.defaultPrevented())
++        return;
+ 
+-EventDispatcher::EventDispatcher(WebProcess& process)
+-    : m_process(process)
+-    , m_queue(WorkQueue::create("com.apple.WebKit.EventDispatcher"_s, WorkQueue::QOS::UserInteractive))
+-    , m_recentWheelEventDeltaFilter(WheelEventDeltaFilter::create())
+-#if ENABLE(MOMENTUM_EVENT_DISPATCHER)
+-    , m_momentumEventDispatcher(WTF::makeUnique<MomentumEventDispatcher>(*this))
+-    , m_observerID(DisplayLinkObserverID::generate())
+-#endif
+-{
++    size_t size = path.size();
++    for (size_t i = 1; i < size; ++i) {
++        Ref currentNode { *path.contextAt(i).node() };
++        currentNode->defaultEventHandler(event);
++        if (event.defaultPrevented() || event.defaultHandled())
++            return;
++    }
+ }
+ 
+-EventDispatcher::~EventDispatcher()
++static bool isInShadowTree(EventTarget* target)
+ {
+-    ASSERT_NOT_REACHED();
++    auto* node = dynamicDowncast<Node>(target);
++    return node && node->isInShadowTree();
+ }
+ 
+-void EventDispatcher::ref() const
++static void dispatchEventInDOM(Event& event, const EventPath& path)
+ {
+-    m_process->ref();
+-}
++    // Invoke capturing event listeners in the reverse order.
++    for (size_t i = path.size(); i > 0; --i) {
++        const EventContext& eventContext = path.contextAt(i - 1);
++        if (eventContext.currentTarget() == eventContext.target())
++            event.setEventPhase(Event::AT_TARGET);
++        else
++            event.setEventPhase(Event::CAPTURING_PHASE);
++        eventContext.handleLocalEvents(event, EventTarget::EventInvokePhase::Capturing);
++        if (event.propagationStopped())
++            return;
++    }
+ 
+-void EventDispatcher::deref() const
+-{
+-    m_process->deref();
++    // Invoke bubbling event listeners.
++    size_t size = path.size();
++    for (size_t i = 0; i < size; ++i) {
++        const EventContext& eventContext = path.contextAt(i);
++        if (eventContext.currentTarget() == eventContext.target())
++            event.setEventPhase(Event::AT_TARGET);
++        else if (event.bubbles())
++            event.setEventPhase(Event::BUBBLING_PHASE);
++        else
++            continue;
++        eventContext.handleLocalEvents(event, EventTarget::EventInvokePhase::Bubbling);
++        if (event.propagationStopped())
++            return;
++    }
+ }
+ 
+-#if ENABLE(ASYNC_SCROLLING) && ENABLE(SCROLLING_THREAD)
+-void EventDispatcher::addScrollingTreeForPage(WebPage& webPage)
++static bool shouldSuppressEventDispatchInDOM(Node& node, Event& event)
+ {
+-    Locker locker { m_scrollingTreesLock };
++    if (!event.isTrusted())
++        return false;
+ 
+-    ASSERT(webPage.scrollingCoordinator());
+-    ASSERT(!m_scrollingTrees.contains(webPage.identifier()));
++    RefPtr localMainFrame = node.protectedDocument()->localMainFrame();
++    if (!localMainFrame)
++        return false;
+ 
+-    Ref scrollingCoordinator = downcast<AsyncScrollingCoordinator>(*webPage.scrollingCoordinator());
+-    RefPtr scrollingTree = dynamicDowncast<ThreadedScrollingTree>(scrollingCoordinator->scrollingTree());
+-    ASSERT(scrollingTree);
+-    m_scrollingTrees.set(webPage.identifier(), WTFMove(scrollingTree));
+-}
++    if (!localMainFrame->protectedLoader()->shouldSuppressTextInputFromEditing())
++        return false;
+ 
+-void EventDispatcher::removeScrollingTreeForPage(WebPage& webPage)
+-{
+-    Locker locker { m_scrollingTreesLock };
+-    ASSERT(m_scrollingTrees.contains(webPage.identifier()));
++    if (auto* textEvent = dynamicDowncast<TextEvent>(event))
++        return textEvent->isKeyboard() || textEvent->isComposition();
+ 
+-    m_scrollingTrees.remove(webPage.identifier());
++    return is<CompositionEvent>(event) || is<InputEvent>(event) || is<KeyboardEvent>(event);
+ }
+-#endif
+ 
+-void EventDispatcher::initializeConnection(IPC::Connection& connection)
++static HTMLInputElement* findInputElementInEventPath(const EventPath& path)
+ {
+-    connection.addMessageReceiver(m_queue.get(), *this, Messages::EventDispatcher::messageReceiverName());
++    size_t size = path.size();
++    for (size_t i = 0; i < size; ++i) {
++        auto& eventContext = path.contextAt(i);
++        if (auto* inputElement = dynamicDowncast<HTMLInputElement>(eventContext.currentTarget()))
++            return inputElement;
++    }
++    return nullptr;
+ }
+ 
+-void EventDispatcher::internalWheelEvent(PageIdentifier pageID, const WebWheelEvent& wheelEvent, RectEdges<WebCore::RubberBandingBehavior> rubberBandableEdges, WheelEventOrigin wheelEventOrigin)
++static bool hasRelevantEventListener(Document& document, const Event& event)
+ {
+-    auto processingSteps = OptionSet<WebCore::WheelEventProcessingSteps> { WheelEventProcessingSteps::SynchronousScrolling, WheelEventProcessingSteps::BlockingDOMEventDispatch };
++    if (document.hasEventListenersOfType(event.type()))
++        return true;
+ 
+-    ensureOnMainRunLoop([pageID] {
+-        if (RefPtr webPage = WebProcess::singleton().webPage(pageID)) {
+-            if (RefPtr corePage = webPage->corePage()) {
+-                if (auto* keyboardScrollingAnimator = corePage->currentKeyboardScrollingAnimator())
+-                    keyboardScrollingAnimator->stopScrollingImmediately();
+-            }
+-        }
+-    });
+-    
+-#if ENABLE(ASYNC_SCROLLING) && ENABLE(SCROLLING_THREAD)
+-    do {
+-        auto platformWheelEvent = platform(wheelEvent);
+-#if PLATFORM(COCOA)
+-        m_recentWheelEventDeltaFilter->updateFromEvent(platformWheelEvent);
+-        if (WheelEventDeltaFilter::shouldApplyFilteringForEvent(platformWheelEvent))
+-            platformWheelEvent = m_recentWheelEventDeltaFilter->eventCopyWithFilteredDeltas(platformWheelEvent);
+-        else if (WheelEventDeltaFilter::shouldIncludeVelocityForEvent(platformWheelEvent))
+-            platformWheelEvent = m_recentWheelEventDeltaFilter->eventCopyWithVelocity(platformWheelEvent);
+-#endif
+-
+-        Locker locker { m_scrollingTreesLock };
+-        RefPtr scrollingTree = m_scrollingTrees.get(pageID);
+-        if (!scrollingTree) {
+-            dispatchWheelEventViaMainThread(pageID, wheelEvent, processingSteps, wheelEventOrigin);
+-            break;
+-        }
+-        
+-        // FIXME: It's pretty horrible that we're updating the back/forward state here.
+-        // WebCore should always know the current state and know when it changes so the
+-        // scrolling tree can be notified.
+-        // We only need to do this at the beginning of the gesture.
+-        if (platformWheelEvent.phase() == PlatformWheelEventPhase::Began)
+-            scrollingTree->setClientAllowedMainFrameRubberBandableEdges(rubberBandableEdges);
+-
+-        auto processingSteps = scrollingTree->determineWheelEventProcessing(platformWheelEvent);
+-        bool useMainThreadForScrolling = processingSteps.contains(WheelEventProcessingSteps::SynchronousScrolling);
+-
+-#if !PLATFORM(COCOA)
+-        // Deliver continuing scroll gestures directly to the scrolling thread until the end.
+-        if ((platformWheelEvent.phase() == PlatformWheelEventPhase::Changed || platformWheelEvent.phase() == PlatformWheelEventPhase::Ended)
+-            && scrollingTree->isUserScrollInProgressAtEventLocation(platformWheelEvent))
+-            useMainThreadForScrolling = false;
+-#endif
+-
+-        scrollingTree->willProcessWheelEvent();
+-
+-        ScrollingThread::dispatch([scrollingTree, wheelEvent, platformWheelEvent, processingSteps, useMainThreadForScrolling, pageID, wheelEventOrigin, this, protectedThis = Ref { *this }] {
+-            if (useMainThreadForScrolling) {
+-                scrollingTree->willSendEventToMainThread(platformWheelEvent);
+-                dispatchWheelEventViaMainThread(pageID, wheelEvent, processingSteps, wheelEventOrigin);
+-                scrollingTree->waitForEventToBeProcessedByMainThread(platformWheelEvent);
+-                return;
+-            }
+-
+-            auto result = scrollingTree->handleWheelEvent(platformWheelEvent, processingSteps);
+-
+-            if (result.needsMainThreadProcessing()) {
+-                dispatchWheelEventViaMainThread(pageID, wheelEvent, result.steps, wheelEventOrigin);
+-                if (result.steps.contains(WheelEventProcessingSteps::SynchronousScrolling))
+-                    return;
+-            }
+-
+-            // If we scrolled on the scrolling thread (even if we send the event to the main thread for passive event handlers)
+-            // respond to the UI process that the event was handled.
+-            if (wheelEventOrigin == WheelEventOrigin::UIProcess)
+-                sendDidReceiveEvent(pageID, wheelEvent.type(), result.wasHandled);
+-        });
+-    } while (false);
+-#else
+-    UNUSED_PARAM(rubberBandableEdges);
+-
+-    dispatchWheelEventViaMainThread(pageID, wheelEvent, processingSteps, wheelEventOrigin);
+-#endif
+-}
+-
+-void EventDispatcher::wheelEvent(PageIdentifier pageID, const WebWheelEvent& wheelEvent, RectEdges<WebCore::RubberBandingBehavior> rubberBandableEdges)
+-{
+-#if ENABLE(MOMENTUM_EVENT_DISPATCHER)
+-    if (m_momentumEventDispatcher->handleWheelEvent(pageID, wheelEvent, rubberBandableEdges)) {
+-        sendDidReceiveEvent(pageID, wheelEvent.type(), true);
+-        return;
+-    }
+-#endif
+-    internalWheelEvent(pageID, wheelEvent, rubberBandableEdges, WheelEventOrigin::UIProcess);
+-}
++    auto legacyType = EventTarget::legacyTypeForEvent(event);
++    if (!legacyType.isNull() && document.hasEventListenersOfType(legacyType))
++        return true;
+ 
+-#if ENABLE(MAC_GESTURE_EVENTS)
+-void EventDispatcher::gestureEvent(FrameIdentifier frameID, PageIdentifier pageID, const WebGestureEvent& gestureEvent, CompletionHandler<void(std::optional<WebEventType>, bool, std::optional<RemoteUserInputEventData>)>&& completionHandler)
+-{
+-    RunLoop::protectedMain()->dispatch([this, frameID, pageID, gestureEvent, completionHandler = WTFMove(completionHandler)] mutable {
+-        dispatchGestureEvent(frameID, pageID, gestureEvent, WTFMove(completionHandler));
+-    });
++    return false;
+ }
+-#endif
+ 
+-#if ENABLE(IOS_TOUCH_EVENTS)
+-void EventDispatcher::takeQueuedTouchEventsForPage(const WebPage& webPage, UniqueRef<TouchEventQueue>& destinationQueue)
++static void resetAfterDispatchInShadowTree(Event& event)
+ {
+-    Locker locker { m_touchEventsLock };
+-
+-    if (auto queue = m_touchEvents.take(webPage.identifier()); queue)
+-        destinationQueue = makeUniqueRefFromNonNullUniquePtr(WTFMove(queue));
++    event.setTarget(nullptr);
++    event.setRelatedTarget(nullptr);
++    // FIXME: We should also clear the event's touch target list.
+ }
+ 
+-void EventDispatcher::touchEvent(PageIdentifier pageID, FrameIdentifier frameID, const WebTouchEvent& touchEvent, CompletionHandler<void(bool, std::optional<RemoteUserInputEventData>)>&& completionHandler)
++void EventDispatcher::dispatchEvent(Node& node, Event& event)
+ {
+-    bool updateListWasEmpty;
+-    {
+-        Locker locker { m_touchEventsLock };
+-        updateListWasEmpty = m_touchEvents.isEmpty();
+-        auto addResult = m_touchEvents.add(pageID, makeUniqueRef<TouchEventQueue>());
+-        if (addResult.isNewEntry)
+-            addResult.iterator->value->append({ frameID, touchEvent, WTFMove(completionHandler) });
+-        else {
+-            auto& queuedEvents = addResult.iterator->value;
+-            ASSERT(!queuedEvents->isEmpty());
+-            auto& touchEventData = queuedEvents->last();
+-            // Coalesce touch move events.
+-            if (touchEvent.type() == WebEventType::TouchMove && touchEventData.event.type() == WebEventType::TouchMove) {
+-                auto coalescedEvents = Vector<WebTouchEvent> { };
+-                coalescedEvents.appendVector(queuedEvents->last().event.coalescedEvents());
+-                coalescedEvents.appendVector(touchEvent.coalescedEvents());
++    ASSERT_WITH_SECURITY_IMPLICATION(ScriptDisallowedScope::InMainThread::isEventDispatchAllowedInSubtree(node));
+ 
+-                auto touchEventWithCoalescedEvents = touchEvent;
+-                touchEventWithCoalescedEvents.setCoalescedEvents(coalescedEvents);
++    LOG_WITH_STREAM(Events, stream << "EventDispatcher::dispatchEvent " << event << " on node " << node);
+ 
+-                queuedEvents->last() = { frameID, touchEventWithCoalescedEvents, WTFMove(completionHandler) };
+-            } else
+-                queuedEvents->append({ frameID, touchEvent, WTFMove(completionHandler) });
+-        }
+-    }
++    Ref protectedNode { node };
++    Ref document = node.document();
++    RefPtr protectedView { document->view() };
++
++    auto typeInfo = eventNames().typeInfoForEvent(event.type());
++    bool shouldDispatchEventToScripts = hasRelevantEventListener(document, event);
+ 
+-    if (updateListWasEmpty) {
+-        RunLoop::protectedMain()->dispatch([this] {
+-            dispatchTouchEvents();
+-        });
++    bool targetOrRelatedTargetIsInShadowTree = node.isInShadowTree() || isInShadowTree(event.relatedTarget());
++    // FIXME: We should also check touch target list.
++    bool hasNoEventListenerOrDefaultEventHandler = !shouldDispatchEventToScripts && !typeInfo.hasDefaultEventHandler() && !node.document().hasConnectedPluginElements();
++    if (hasNoEventListenerOrDefaultEventHandler && !targetOrRelatedTargetIsInShadowTree) {
++        event.resetBeforeDispatch();
++        event.setTarget(RefPtr { EventPath::eventTargetRespectingTargetRules(node) });
++        return;
+     }
+-}
+ 
+-void EventDispatcher::dispatchTouchEvents()
+-{
+-    TraceScope traceScope(DispatchTouchEventsStart, DispatchTouchEventsEnd);
++    EventPath eventPath { node, event };
+ 
+-    HashMap<PageIdentifier, UniqueRef<TouchEventQueue>> localCopy;
+-    {
+-        Locker locker { m_touchEventsLock };
+-        localCopy.swap(m_touchEvents);
++    if (event.isTrusted() && is<MouseEvent>(event)
++        && (typeInfo.type() == EventType::mousedown || typeInfo.type() == EventType::mouseup || typeInfo.type() == EventType::click || typeInfo.type() == EventType::dblclick)) {
++        eventPath.adjustForDisabledFormControl();
+     }
+ 
+-    for (auto& slot : localCopy) {
+-        if (RefPtr webPage = WebProcess::singleton().webPage(slot.key))
+-            webPage->dispatchAsynchronousTouchEvents(WTFMove(slot.value));
++    bool shouldClearTargetsAfterDispatch = false;
++    for (size_t i = eventPath.size(); i > 0; --i) {
++        const EventContext& eventContext = eventPath.contextAt(i - 1);
++        // FIXME: We should also set shouldClearTargetsAfterDispatch to true if an EventTarget object in eventContext's touch target list
++        // is a node and its root is a shadow root.
++        if (eventContext.target()) {
++            shouldClearTargetsAfterDispatch = isInShadowTree(eventContext.protectedTarget().get()) || isInShadowTree(eventContext.protectedRelatedTarget().get());
++            break;
++        }
+     }
+-}
+-#endif
+ 
+-void EventDispatcher::dispatchWheelEventViaMainThread(WebCore::PageIdentifier pageID, const WebWheelEvent& wheelEvent, OptionSet<WheelEventProcessingSteps> processingSteps, WheelEventOrigin wheelEventOrigin)
+-{
+-    ASSERT(!RunLoop::isMain());
+-    RunLoop::protectedMain()->dispatch([this, protectedThis = Ref { *this }, pageID, wheelEvent, wheelEventOrigin, steps = processingSteps - WheelEventProcessingSteps::AsyncScrolling] {
+-        dispatchWheelEvent(pageID, wheelEvent, steps, wheelEventOrigin);
+-    });
+-}
+-
+-void EventDispatcher::dispatchWheelEvent(PageIdentifier pageID, const WebWheelEvent& wheelEvent, OptionSet<WheelEventProcessingSteps> processingSteps, WheelEventOrigin wheelEventOrigin)
+-{
+-    ASSERT(RunLoop::isMain());
+-
+-    RefPtr webPage = WebProcess::singleton().webPage(pageID);
+-    if (!webPage)
++    if (hasNoEventListenerOrDefaultEventHandler) {
++        if (shouldClearTargetsAfterDispatch)
++            resetAfterDispatchInShadowTree(event);
+         return;
+-
+-    bool handled = false;
+-    if (webPage->mainFrame()) {
+-        auto [result, _] = webPage->wheelEvent(webPage->mainFrame()->frameID(), wheelEvent, processingSteps);
+-        handled = result.wasHandled();
+     }
+ 
+-    if (processingSteps.contains(WheelEventProcessingSteps::SynchronousScrolling) && wheelEventOrigin == EventDispatcher::WheelEventOrigin::UIProcess)
+-        sendDidReceiveEvent(pageID, wheelEvent.type(), handled);
+-}
+-
+-#if ENABLE(MAC_GESTURE_EVENTS)
+-void EventDispatcher::dispatchGestureEvent(FrameIdentifier frameID, PageIdentifier pageID, const WebGestureEvent& gestureEvent, CompletionHandler<void(std::optional<WebEventType>, bool, std::optional<RemoteUserInputEventData>)>&& completionHandler)
+-{
+-    ASSERT(RunLoop::isMain());
+-
+-    RefPtr webPage = WebProcess::singleton().webPage(pageID);
+-    if (!webPage)
+-        return completionHandler(gestureEvent.type(), false, std::nullopt);
+-
+-    webPage->gestureEvent(frameID, gestureEvent, WTFMove(completionHandler));
+-}
+-#endif
+-
+-void EventDispatcher::sendDidReceiveEvent(PageIdentifier pageID, WebEventType eventType, bool didHandleEvent)
+-{
+-    WebProcess::singleton().protectedParentProcessConnection()->send(Messages::WebPageProxy::DidReceiveEvent(eventType, didHandleEvent, std::nullopt), pageID);
+-}
+-
+-void EventDispatcher::notifyScrollingTreesDisplayDidRefresh(PlatformDisplayID displayID)
+-{
+-#if ENABLE(ASYNC_SCROLLING) && ENABLE(SCROLLING_THREAD)
+-    Locker locker { m_scrollingTreesLock };
+-    for (auto keyValuePair : m_scrollingTrees)
+-        Ref { *keyValuePair.value }->displayDidRefresh(displayID);
+-#endif
+-}
++    event.resetBeforeDispatch();
+ 
+-#if HAVE(DISPLAY_LINK)
+-void EventDispatcher::displayDidRefresh(PlatformDisplayID displayID, const DisplayUpdate& displayUpdate, bool sendToMainThread)
+-{
+-    tracePoint(DisplayRefreshDispatchingToMainThread, displayID, sendToMainThread);
++    event.setTarget(RefPtr { EventPath::eventTargetRespectingTargetRules(node) });
++    if (!event.target())
++        return;
+ 
+-    ASSERT(!RunLoop::isMain());
++    InputElementClickState clickHandlingState;
++    clickHandlingState.trusted = event.isTrusted();
+ 
+-#if ENABLE(MOMENTUM_EVENT_DISPATCHER)
+-    m_momentumEventDispatcher->displayDidRefresh(displayID);
+-#endif
++    RefPtr inputForLegacyPreActivationBehavior = dynamicDowncast<HTMLInputElement>(node);
++    if (!inputForLegacyPreActivationBehavior && event.bubbles() && isAnyClick(event))
++        inputForLegacyPreActivationBehavior = findInputElementInEventPath(eventPath);
++    if (inputForLegacyPreActivationBehavior
++        && (!event.isTrusted() || !inputForLegacyPreActivationBehavior->isDisabledFormControl())) {
++        inputForLegacyPreActivationBehavior->willDispatchEvent(event, clickHandlingState);
++    }
+ 
+-    notifyScrollingTreesDisplayDidRefresh(displayID);
++    if (!event.propagationStopped() && !eventPath.isEmpty() && !shouldSuppressEventDispatchInDOM(node, event) && shouldDispatchEventToScripts) {
++        event.setEventPath(eventPath);
++        dispatchEventInDOM(event, eventPath);
++    }
+ 
+-    if (!sendToMainThread)
+-        return;
++    event.resetAfterDispatch();
+ 
+-    RunLoop::protectedMain()->dispatch([displayID, displayUpdate]() {
+-        DisplayRefreshMonitorManager::sharedManager().displayDidRefresh(displayID, displayUpdate);
+-    });
+-}
+-#endif
++    if (clickHandlingState.stateful)
++        inputForLegacyPreActivationBehavior->didDispatchClickEvent(event, clickHandlingState);
+ 
+-void EventDispatcher::pageScreenDidChange(PageIdentifier pageID, PlatformDisplayID displayID, std::optional<unsigned> nominalFramesPerSecond)
+-{
+-#if ENABLE(MOMENTUM_EVENT_DISPATCHER)
+-    m_momentumEventDispatcher->pageScreenDidChange(pageID, displayID, nominalFramesPerSecond);
+-#else
+-    UNUSED_PARAM(pageID);
+-    UNUSED_PARAM(displayID);
+-#endif
+-}
++    // Call default event handlers. While the DOM does have a concept of preventing
++    // default handling, the detail of which handlers are called is an internal
++    // implementation detail and not part of the DOM.
++    if (typeInfo.hasDefaultEventHandler() && !event.defaultPrevented() && !event.defaultHandled() && !event.isDefaultEventHandlerIgnored()) {
++        // FIXME: Not clear why we need to reset the target for the default event handlers.
++        // We should research this, and remove this code if possible.
++        RefPtr finalTarget = event.target();
++        event.setTarget(RefPtr { EventPath::eventTargetRespectingTargetRules(node) });
++        callDefaultEventHandlersInBubblingOrder(event, eventPath);
++        event.setTarget(WTFMove(finalTarget));
++    }
+ 
+-#if ENABLE(MOMENTUM_EVENT_DISPATCHER)
+-void EventDispatcher::setScrollingAccelerationCurve(PageIdentifier pageID, std::optional<ScrollingAccelerationCurve> curve)
+-{
+-    m_momentumEventDispatcher->setScrollingAccelerationCurve(pageID, curve);
++    if (shouldClearTargetsAfterDispatch)
++        resetAfterDispatchInShadowTree(event);
+ }
+ 
+-void EventDispatcher::handleSyntheticWheelEvent(WebCore::PageIdentifier pageIdentifier, const WebWheelEvent& event, WebCore::RectEdges<WebCore::RubberBandingBehavior> rubberBandableEdges)
++template<typename T>
++static void dispatchEventWithType(const Vector<T*>& targets, Event& event)
+ {
+-    internalWheelEvent(pageIdentifier, event, rubberBandableEdges, WheelEventOrigin::MomentumEventDispatcher);
+-}
++    ASSERT(targets.size() >= 1);
++    ASSERT(*targets.begin());
+ 
+-void EventDispatcher::startDisplayDidRefreshCallbacks(WebCore::PlatformDisplayID displayID)
+-{
+-    WebProcess::singleton().protectedParentProcessConnection()->send(Messages::WebProcessProxy::StartDisplayLink(m_observerID, displayID, WebCore::FullSpeedFramesPerSecond), 0);
++    EventPath eventPath { targets };
++    event.setTarget(RefPtr { *targets.begin() });
++    event.setEventPath(eventPath);
++    event.resetBeforeDispatch();
++    dispatchEventInDOM(event, eventPath);
++    event.resetAfterDispatch();
+ }
+ 
+-void EventDispatcher::stopDisplayDidRefreshCallbacks(WebCore::PlatformDisplayID displayID)
++void EventDispatcher::dispatchEvent(const Vector<EventTarget*>& targets, Event& event)
+ {
+-    WebProcess::singleton().protectedParentProcessConnection()->send(Messages::WebProcessProxy::StopDisplayLink(m_observerID, displayID), 0);
++    dispatchEventWithType<EventTarget>(targets, event);
+ }
+ 
+-#if ENABLE(MOMENTUM_EVENT_DISPATCHER_TEMPORARY_LOGGING)
+-void EventDispatcher::flushMomentumEventLoggingSoon()
+-{
+-    // FIXME: Nothing keeps this alive.
+-    queue().dispatchAfter(1_s, [this] {
+-        m_momentumEventDispatcher->flushLog();
+-    });
+ }
+-#endif
+-#endif // ENABLE(MOMENTUM_EVENT_DISPATCHER)
+-
+-} // namespace WebKit
 --- a/Source/WebCore/page/EventHandler.cpp
 +++ b/Source/WebCore/page/EventHandler.cpp
 @@ -1878,8 +1878,14 @@
@@ -311,6 +1544,29 @@
      paint.setImageFilter(createDropShadowFilterIfNeeded(ShadowStyle::Inset));
      m_canvas.drawDRRect(SkRRect::MakeRect(outerRect), innerRRect, paint);
  }
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/GraphicsLayerCoordinated.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/GraphicsLayerCoordinated.cpp
+@@ -46,6 +46,10 @@
+ 
+ namespace WebCore {
+ 
++class ScrollingTree;
++ScrollingTree* pauseLockForHitTesting();
++void resumeLockForHitTesting(ScrollingTree*);
++
+ Ref<GraphicsLayer> GraphicsLayer::create(GraphicsLayerFactory* factory, GraphicsLayerClient& client, Type layerType)
+ {
+     if (factory)
+@@ -726,7 +730,9 @@
+ 
+     recursiveCommitChanges(commitState);
+ 
++    auto* scrollingTree = pauseLockForHitTesting();
+     bool hasPendingTilesCreation = updateBackingStoresIfNeeded();
++    resumeLockForHitTesting(scrollingTree);
+     if (hasPendingTilesCreation)
+         client().notifySubsequentFlushRequired(this);
+ }
 --- a/Source/WebKit/UIProcess/gtk/HardwareAccelerationManager.cpp
 +++ b/Source/WebKit/UIProcess/gtk/HardwareAccelerationManager.cpp
 @@ -41,13 +41,9 @@
@@ -327,6 +1583,125 @@
  
      const char* forceCompositing = getenv("WEBKIT_FORCE_COMPOSITING_MODE");
      if (forceCompositing && !strcmp(forceCompositing, "0"))
+--- a/Source/WebCore/platform/graphics/ImageFrameWorkQueue.cpp
++++ b/Source/WebCore/platform/graphics/ImageFrameWorkQueue.cpp
+@@ -29,6 +29,8 @@
+ #include "BitmapImageSource.h"
+ #include "ImageDecoder.h"
+ #include "Logging.h"
++#include <sys/resource.h>
++#include <wtf/Lock.h>
+ #include <wtf/SystemTracing.h>
+ 
+ namespace WebCore {
+@@ -64,7 +66,11 @@
+ 
+     m_workQueue = WorkQueue::create("org.webkit.ImageDecoder"_s, WorkQueue::QOS::Default);
+ 
++    // Every image has a thread of its own. Two cores also have to scroll, so decode one image at a time and give way.
++    static Lock oneAtATime;
++
+     m_workQueue->dispatch([protectedThis = Ref { *this }, protectedWorkQueue = Ref { *m_workQueue }, protectedSource = this->protectedSource(), protectedDecoder = Ref { *decoder }, protectedRequestQueue = Ref { requestQueue() }] () mutable {
++        setpriority(PRIO_PROCESS, 0, 5);
+         Request request;
+         while (protectedRequestQueue->dequeue(request)) {
+             TraceScope tracingScope(AsyncImageDecodeStart, AsyncImageDecodeEnd);
+@@ -75,7 +81,11 @@
+             if (minimumDecodingDuration > 0_s)
+                 startingTime = MonotonicTime::now();
+ 
+-            PlatformImagePtr platformImage = protectedDecoder->createFrameImageAtIndex(request.index, request.subsamplingLevel, request.options);
++            PlatformImagePtr platformImage;
++            {
++                Locker locker { oneAtATime };
++                platformImage = protectedDecoder->createFrameImageAtIndex(request.index, request.subsamplingLevel, request.options);
++            }
+             RefPtr nativeImage = NativeImage::create(WTFMove(platformImage));
+ 
+             // Pretend as if decoding the frame took minimumDecodingDuration.
+--- a/Source/WebCore/platform/image-decoders/jpeg/JPEGImageDecoder.cpp
++++ b/Source/WebCore/platform/image-decoders/jpeg/JPEGImageDecoder.cpp
+@@ -421,6 +421,9 @@
+             m_info.enable_2pass_quant = FALSE;
+             m_info.do_block_smoothing = TRUE;
+ 
++            m_info.scale_num = m_decoder->scaleInEighths();
++            m_info.scale_denom = 8;
++
+             // Start decompressor.
+             if (!jpeg_start_decompress(&m_info))
+                 return false; // I/O suspension.
+@@ -566,6 +569,38 @@
+     clear();
+ }
+ 
++PlatformImagePtr JPEGImageDecoder::createFrameImageAtIndex(size_t index, SubsamplingLevel subsamplingLevel, const DecodingOptions& options)
++{
++    {
++        Locker locker { m_lock };
++        chooseScale(options.sizeForDrawing());
++    }
++    return ScalableImageDecoder::createFrameImageAtIndex(index, subsamplingLevel, options);
++}
++
++// JPEG can be decoded to 1/2, 1/4 or 1/8 of its size for a fraction of the time and memory. Never below the size on screen.
++void JPEGImageDecoder::chooseScale(const std::optional<IntSize>& sizeForDrawing)
++{
++    if (failed())
++        return;
++
++    auto fullSize = size();
++    unsigned scale = 8;
++    if (sizeForDrawing && !sizeForDrawing->isEmpty() && isAllDataReceived() && m_orientation == ImageOrientation::Orientation::None) {
++        while (scale > 1 && fullSize.width() * scale / 16 >= static_cast<unsigned>(sizeForDrawing->width()) && fullSize.height() * scale / 16 >= static_cast<unsigned>(sizeForDrawing->height()))
++            scale /= 2;
++    }
++
++    if (!m_frameBufferCache.isEmpty() && !m_frameBufferCache[0].isInvalid()) {
++        // Something was decoded already. A finished frame is good enough if it is as large, a partial one is not worth finishing.
++        if (scale == m_scaleInEighths || (scale < m_scaleInEighths && m_frameBufferCache[0].isComplete()))
++            return;
++        m_frameBufferCache.clear();
++        clear();
++    }
++    m_scaleInEighths = scale;
++}
++
+ ScalableImageDecoderFrame* JPEGImageDecoder::frameBufferAtIndex(size_t index)
+ {
+     if (index)
+@@ -659,7 +694,8 @@
+     // Initialize the framebuffer if needed.
+     auto& buffer = m_frameBufferCache[0];
+     if (buffer.isInvalid()) {
+-        if (!buffer.initialize(size(), m_premultiplyAlpha))
++        auto* info = m_reader->info();
++        if (!buffer.initialize(IntSize(info->output_width, info->output_height), m_premultiplyAlpha))
+             return setFailed();
+         buffer.setDecodingStatus(DecodingStatus::Partial);
+         // The buffer is transparent outside the decoded area while the image is
+--- a/Source/WebCore/platform/image-decoders/jpeg/JPEGImageDecoder.h
++++ b/Source/WebCore/platform/image-decoders/jpeg/JPEGImageDecoder.h
+@@ -58,6 +58,8 @@
+         // ScalableImageDecoder
+         String filenameExtension() const override { return "jpg"_s; }
+         ScalableImageDecoderFrame* frameBufferAtIndex(size_t index) override;
++        PlatformImagePtr createFrameImageAtIndex(size_t, SubsamplingLevel, const DecodingOptions&) override;
++        unsigned scaleInEighths() const { return m_scaleInEighths; }
+         // CAUTION: setFailed() deletes |m_reader|.  Be careful to avoid
+         // accessing deleted memory, especially when calling this from inside
+         // JPEGImageReader!
+@@ -87,8 +89,10 @@
+         bool outputScanlines(ScalableImageDecoderFrame& buffer);
+ 
+         void clear();
++        void chooseScale(const std::optional<IntSize>& sizeForDrawing) WTF_REQUIRES_LOCK(m_lock);
+ 
+         std::unique_ptr<JPEGImageReader> m_reader;
++        unsigned m_scaleInEighths { 8 };
+ #if USE(LCMS)
+         LCMSTransformPtr m_iccTransform;
+ #endif
 --- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.cpp
 @@ -62,6 +62,10 @@
@@ -340,15 +1715,35 @@
  namespace WebKit {
  using namespace WebCore;
  
-@@ -183,6 +187,8 @@
-     Ref page { m_webPage };
-     page->updateRendering();
-     page->flushPendingEditorStateUpdate();
+@@ -194,6 +198,9 @@
+ #else
+     flags.add(FinalizeRenderingUpdateFlags::ApplyScrollingTreeLayerPositions);
+ #endif
++    m_sceneState->setIsBeingChanged(true);
 +    if (auto* frameView = page->localMainFrameView())
 +        setOverscrollColor(frameView->documentBackgroundColor());
+     page->finalizeRenderingUpdate(flags);
  
-     if (m_overlayCompositingLayer)
-         m_overlayCompositingLayer->flushCompositingState(visibleContentsRect());
+     if (m_pendingResize) {
+@@ -218,6 +225,7 @@
+     bool didChangeSceneState = m_sceneState->flush();
+     if (m_compositionRequired || m_pendingResize || m_forceFrameSync || didChangeSceneState)
+         commitSceneState();
++    m_sceneState->setIsBeingChanged(false);
+ 
+     m_compositionRequired = false;
+     m_pendingResize = false;
+--- a/Source/WebCore/loader/cache/MemoryCache.cpp
++++ b/Source/WebCore/loader/cache/MemoryCache.cpp
+@@ -50,7 +50,7 @@
+ namespace WebCore {
+ 
+ static const int cDefaultCacheCapacity = 8192 * 1024;
+-static const Seconds cMinDelayBeforeLiveDecodedPrune { 1_s };
++static const Seconds cMinDelayBeforeLiveDecodedPrune { 4_s }; // With 1 s, each picture that arrives had its whole tile decoded again.
+ static const float cTargetPrunePercentage = .95f; // Percentage of capacity toward which we prune, to avoid immediately pruning again.
+ 
+ MemoryCache& MemoryCache::singleton()
 --- a/Source/WebCore/rendering/RenderBoxModelObject.cpp
 +++ b/Source/WebCore/rendering/RenderBoxModelObject.cpp
 @@ -316,6 +316,10 @@
@@ -362,9 +1757,69 @@
          // FIXME: Calling isVisibleInViewport() is not cheap. Find a way to make this faster.
          return isVisibleInViewport() ? DecodingMode::Synchronous : DecodingMode::Asynchronous;
      };
+@@ -327,7 +331,7 @@
+ 
+         // <img decoding="async"> forces asynchronous decoding but make sure this
+         // will not cause flickering.
+-        if (imgElement->decodingMode() == DecodingMode::Asynchronous) {
++        if (imgElement->decodingMode() == DecodingMode::Asynchronous && element()->hasEverPaintedImages()) {
+             if (bitmapImage->isAsyncDecodingEnabledForTesting() || bitmapImage->isAnimated())
+                 return DecodingMode::Asynchronous;
+ 
+@@ -336,6 +340,11 @@
+         }
+     }
+ 
++    // A picture that appears for the first time leaves no gap where something was before. It may come a moment
++    // later, but decoding it here stops the page.
++    if (element() && !element()->hasEverPaintedImages() && !bitmapImage->isAnimated() && bitmapImage->isLargeForDecoding())
++        return DecodingMode::Asynchronous;
++
+     // isAsyncDecodingEnabledForTesting() forces async image decoding regardless of the size.
+     if (bitmapImage->isAsyncDecodingEnabledForTesting())
+         return DecodingMode::Asynchronous;
+--- a/Source/WebCore/rendering/RenderImage.cpp
++++ b/Source/WebCore/rendering/RenderImage.cpp
+@@ -758,7 +758,7 @@
+         theme().paintSystemPreviewBadge(*img, paintInfo, rect);
+ #endif
+ 
+-    if (element() && !paintInfo.context().paintingDisabled())
++    if (element() && !paintInfo.context().paintingDisabled() && drawResult == ImageDrawResult::DidDraw)
+         element()->setHasEverPaintedImages(true);
+ 
+     return drawResult;
+--- a/Source/WebCore/rendering/RenderLayerBacking.cpp
++++ b/Source/WebCore/rendering/RenderLayerBacking.cpp
+@@ -3305,6 +3305,12 @@
+         if (image->currentFrameOrientation() != ImageOrientation::Orientation::None)
+             return false;
+ 
++        // Handing over the picture means decoding all of it here and now. Without a real transform (translateZ(0) is a
++        // popular habit) painting it at the size on screen looks the same. A zoomed picture still needs every pixel.
++        auto* transform = m_owningLayer.transform();
++        if (image->isLargeForDecoding() && !image->isAnimated() && (!transform || transform->isIdentity()))
++            return false;
++
+         return m_graphicsLayer->shouldDirectlyCompositeImage(image);
+     }
+ 
+--- a/Source/WebCore/rendering/RenderLayerCompositor.cpp
++++ b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+@@ -3805,6 +3805,10 @@
+     if (!renderer.isTransformed())
+         return false;
+ 
++    // translateZ(0) on every picture of a long list means hundreds of layers to compute for each frame.
++    if (is<RenderImage>(renderer) && renderer.hasLayer() && renderer.layer()->transform() && renderer.layer()->transform()->isIdentity())
++        return false;
++
+     auto compositingPolicy = m_compositingPolicy;
+ #if !USE(COMPOSITING_FOR_SMALL_CANVASES)
+     if (RefPtr canvas = dynamicDowncast<HTMLCanvasElement>(renderer.element())) {
 --- a/Source/WebCore/platform/ScrollAnimationKinetic.cpp
 +++ b/Source/WebCore/platform/ScrollAnimationKinetic.cpp
-@@ -27,9 +27,15 @@
+@@ -27,9 +27,17 @@
  #include "config.h"
  #include "ScrollAnimationKinetic.h"
  
@@ -376,11 +1831,13 @@
 +#include <wtf/Function.h>
 +#include <wtf/Lock.h>
 +#include <wtf/MathExtras.h>
++#include <wtf/RecursiveLockAdapter.h>
++#include <wtf/Threading.h>
 +#include <wtf/Vector.h>
  #include <wtf/text/TextStream.h>
  
  /*
-@@ -65,16 +71,208 @@
+@@ -65,16 +73,222 @@
   *   f2(x) = t exp(-mx / 2)
   */
  
@@ -574,15 +2031,29 @@
 +    return std::round(x);
 +}
 +
-+static thread_local Vector<ScrollAnimationKinetic*> s_animations;
++// An animation runs on the thread that created it, but the main thread may destroy one of the scrolling thread
++// together with its node. The lock keeps it alive while a touch stops it.
++struct AnimationOfThread {
++    ScrollAnimationKinetic* animation;
++    uint32_t thread;
++};
++static RecursiveLock s_animationsLock;
++
++static Vector<AnimationOfThread>& animations()
++{
++    static NeverDestroyed<Vector<AnimationOfThread>> all;
++    return all;
++}
 +
 +bool ScrollAnimationKinetic::stopAll()
 +{
++    Locker locker { s_animationsLock };
 +    bool stopped = false;
-+    for (auto* animation : copyToVector(s_animations)) {
-+        if (!s_animations.contains(animation) || !animation->isActive())
++    uint32_t thread = Thread::current().uid();
++    for (auto entry : copyToVector(animations())) {
++        if (entry.thread != thread || !animations().containsIf([&](auto& other) { return other.animation == entry.animation; }) || !entry.animation->isActive())
 +            continue;
-+        animation->stop();
++        entry.animation->stop();
 +        stopped = true;
 +    }
 +    return stopped;
@@ -591,7 +2062,7 @@
  ScrollAnimationKinetic::PerAxisData::PerAxisData(double lower, double upper, double initialOffset, double initialVelocity)
      : m_lower(lower)
      , m_upper(upper)
-@@ -85,25 +283,22 @@
+@@ -85,25 +299,22 @@
  {
  }
  
@@ -624,22 +2095,24 @@
          m_offset = round(m_offset);
          m_velocity = 0;
      }
-@@ -114,9 +309,13 @@
+@@ -114,9 +325,15 @@
  ScrollAnimationKinetic::ScrollAnimationKinetic(ScrollAnimationClient& client)
      : ScrollAnimation(Type::Kinetic, client)
  {
-+    s_animations.append(this);
++    Locker locker { s_animationsLock };
++    animations().append({ this, Thread::current().uid() });
  }
  
 -ScrollAnimationKinetic::~ScrollAnimationKinetic() = default;
 +ScrollAnimationKinetic::~ScrollAnimationKinetic()
 +{
-+    s_animations.removeAll(this);
++    Locker locker { s_animationsLock };
++    animations().removeAllMatching([this](auto& entry) { return entry.animation == this; });
 +}
  
  void ScrollAnimationKinetic::appendToScrollHistory(const PlatformWheelEvent& event)
  {
-@@ -215,11 +414,17 @@
+@@ -215,11 +432,17 @@
      if (m_horizontalData && !m_horizontalData.value().animateScroll(elapsedTime))
          m_horizontalData = std::nullopt;
  
@@ -680,6 +2153,26 @@
      FloatSize accumulateVelocityFromPreviousGesture(const MonotonicTime, const FloatPoint&, const FloatSize&);
  
  private:
+--- a/Source/WebCore/page/scrolling/ScrollingThread.cpp
++++ b/Source/WebCore/page/scrolling/ScrollingThread.cpp
+@@ -29,6 +29,7 @@
+ #if ENABLE(SCROLLING_THREAD) || ENABLE(THREADED_ANIMATION_RESOLUTION)
+ 
+ #include <mutex>
++#include <sys/resource.h>
+ #include <wtf/MainThread.h>
+ #include <wtf/NeverDestroyed.h>
+ 
+@@ -48,6 +49,9 @@
+ ScrollingThread::ScrollingThread()
+     : m_runLoop(RunLoop::create("WebCore: Scrolling"_s, ThreadType::Graphics, Thread::QOS::UserInteractive))
+ {
++    m_runLoop->dispatch([] {
++        setpriority(PRIO_PROCESS, 0, -10); // This thread only, see ThreadedCompositor.
++    });
+ }
+ 
+ bool ScrollingThread::isCurrentThread()
 --- a/Source/WebCore/page/scrolling/ScrollingTree.cpp
 +++ b/Source/WebCore/page/scrolling/ScrollingTree.cpp
 @@ -48,6 +48,8 @@
@@ -820,7 +2313,16 @@
      return buffer;
 --- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
-@@ -56,6 +56,14 @@
+@@ -26,6 +26,8 @@
+ #include "config.h"
+ #include "ThreadedCompositor.h"
+ 
++#include <sys/resource.h>
++
+ #if USE(COORDINATED_GRAPHICS)
+ #include "AcceleratedSurface.h"
+ #include "CompositingRunLoop.h"
+@@ -56,6 +58,14 @@
  #include <GLES2/gl2.h>
  #endif
  
@@ -835,7 +2337,7 @@
  namespace WebKit {
  using namespace WebCore;
  
-@@ -104,6 +112,7 @@
+@@ -104,6 +114,7 @@
      m_attributes.viewportSize.scale(m_attributes.deviceScaleFactor);
  
      m_surface->didCreateCompositingRunLoop(m_compositingRunLoop->runLoop());
@@ -843,7 +2345,15 @@
  
  #if HAVE(DISPLAY_LINK)
  #if USE(GLIB_EVENT_LOOP)
-@@ -151,6 +160,7 @@
+@@ -115,6 +126,7 @@
+ #endif
+ 
+     m_compositingRunLoop->performTaskSync([this, protectedThis = Ref { *this }] {
++        setpriority(PRIO_PROCESS, 0, -10); // This thread only. Fails without root, which is fine.
+ #if !HAVE(DISPLAY_LINK)
+         m_display.updateTimer = makeUnique<RunLoop::Timer>(RunLoop::current(), this, &ThreadedCompositor::displayUpdateFired);
+ #if USE(GLIB_EVENT_LOOP)
+@@ -151,6 +163,7 @@
  void ThreadedCompositor::invalidate()
  {
      ASSERT(RunLoop::isMain());
@@ -851,31 +2361,46 @@
      m_compositingRunLoop->stopUpdates();
  #if HAVE(DISPLAY_LINK)
      m_didRenderFrameTimer.stop();
-@@ -244,6 +254,7 @@
+@@ -244,6 +257,22 @@
      if (!m_textureMapper)
          m_textureMapper = TextureMapper::create();
  
 +    WebCore::beginTileUpdates();
++
++    // Show a new state of the page in one step, when all it changes on screen is painted. Until then the old one keeps
++    // scrolling. The main thread is not told about this frame, so it does not pile up more. The limit is a safety net.
++    static constexpr Seconds maximumHold { 1_s };
++    auto now = MonotonicTime::now();
++    if ((!m_sceneHeldSince || now - m_sceneHeldSince < maximumHold) && !m_sceneState->layersOnScreen().isEmpty() && !m_sceneState->isReadyToShow()) {
++        if (!m_sceneHeldSince)
++            m_sceneHeldSince = now;
++        for (auto& layer : m_sceneState->layersOnScreen())
++            layer->flushScrollingOnly(*m_textureMapper);
++        return;
++    }
++    m_sceneHeldSince = { };
++    m_overscrollColorOnScreen = overscrollColor();
++
      m_sceneState->rootLayer().flushCompositingState(*m_textureMapper);
      for (auto& layer : m_sceneState->committedLayers())
          layer->flushCompositingState(*m_textureMapper);
-@@ -303,7 +314,7 @@
+@@ -303,7 +332,7 @@
      m_textureMapper->endClip();
      m_textureMapper->endPainting();
  
 -    if (sceneHasRunningAnimations)
-+    if (sceneHasRunningAnimations || WebCore::hasDeferredTileUpdates())
++    if (sceneHasRunningAnimations || m_sceneHeldSince || WebCore::hasDeferredTileUpdates())
          scheduleUpdate();
  }
  
-@@ -362,8 +373,18 @@
+@@ -362,13 +391,24 @@
  
      m_surface->clearIfNeeded();
  
 +    bool overscrollIsAnimating = false;
 +    if (double overscroll = overscrollForFrame(overscrollIsAnimating)) {
 +        viewportTransform.translate(0, overscroll);
-+        uint32_t color = overscrollColor();
++        uint32_t color = m_overscrollColorOnScreen;
 +        glClearColor((color >> 16 & 255) / 255.f, (color >> 8 & 255) / 255.f, (color & 255) / 255.f, 1);
 +        glClear(GL_COLOR_BUFFER_BIT);
 +    }
@@ -887,9 +2412,100 @@
      WTFEndSignpost(this, PaintToGLContext);
  
      uint32_t compositionRequestID = m_compositionRequestID.load();
+ #if HAVE(DISPLAY_LINK)
+-    m_compositionResponseID = compositionRequestID;
++    if (!m_sceneHeldSince)
++        m_compositionResponseID = compositionRequestID;
+     if (!m_didRenderFrameTimer.isActive())
+         m_didRenderFrameTimer.startOneShot(0_s);
+ #elif !HAVE(OS_SIGNPOST) && !USE(SYSPROF_CAPTURE)
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.h
+@@ -147,6 +147,8 @@
+ #endif
+ 
+     std::atomic<uint32_t> m_compositionRequestID { 0 };
++    MonotonicTime m_sceneHeldSince;
++    uint32_t m_overscrollColorOnScreen { 0xffffff };
+ #if HAVE(DISPLAY_LINK)
+     std::atomic<uint32_t> m_compositionResponseID { 0 };
+     RunLoop::Timer m_didRenderFrameTimer;
+--- a/Source/WebCore/page/scrolling/ThreadedScrollingTree.cpp
++++ b/Source/WebCore/page/scrolling/ThreadedScrollingTree.cpp
+@@ -374,13 +374,33 @@
+     });
+ }
+ 
++static ScrollingTree* s_treeLockedForHitTesting; // Main thread only.
++
+ void ThreadedScrollingTree::lockLayersForHitTesting()
+ {
+     m_layerHitTestMutex.lock();
++    s_treeLockedForHitTesting = this;
++}
++
++// The main thread keeps the lock while it changes layers and then records what they show, which can take most of a second.
++// Wheel events wait for it. The layers do not change any more while recording, so let them pass.
++ScrollingTree* pauseLockForHitTesting()
++{
++    auto* tree = s_treeLockedForHitTesting;
++    if (tree)
++        tree->unlockLayersForHitTesting();
++    return tree;
++}
++
++void resumeLockForHitTesting(ScrollingTree* tree)
++{
++    if (tree)
++        tree->lockLayersForHitTesting();
+ }
+ 
+ void ThreadedScrollingTree::unlockLayersForHitTesting()
+ {
++    s_treeLockedForHitTesting = nullptr;
+     m_layerHitTestMutex.unlock();
+ }
+ 
 --- a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
 +++ b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
-@@ -1642,6 +1642,14 @@
+@@ -916,6 +916,27 @@
+         webkitWebViewBaseNextPresentationUpdateFrame(webViewBase);
+ }
+ #else
++// Direct presentation (AcceleratedBackingStoreDMABuf): only while nothing of this window is drawn over the page.
++// The application says so for its own overlays with the data "kiesel-covered".
++WebCore::IntRect webkitWebViewBaseDirectPresentationRect(WebKitWebViewBase* webViewBase)
++{
++    auto* widget = GTK_WIDGET(webViewBase);
++    auto* priv = webViewBase->priv;
++    if (!gtk_widget_get_mapped(widget) || priv->isBlank || priv->dialog || priv->pageProxy->isShowingNavigationGestureSnapshot()
++        || g_object_get_data(G_OBJECT(widget), "kiesel-covered"))
++        return { };
++    auto* toplevel = gtk_widget_get_toplevel(widget);
++    int x, y;
++    if (!gtk_widget_is_toplevel(toplevel) || !gtk_widget_translate_coordinates(widget, toplevel, 0, 0, &x, &y))
++        return { };
++    return { x, y, gtk_widget_get_allocated_width(widget), gtk_widget_get_allocated_height(widget) };
++}
++
++void webkitWebViewBaseDidPresentDirectly(WebKitWebViewBase* webViewBase)
++{
++    webkitWebViewBaseNextPresentationUpdateFrame(webViewBase);
++}
++
+ static gboolean webkitWebViewBaseDraw(GtkWidget* widget, cairo_t* cr)
+ {
+     WebKitWebViewBase* webViewBase = WEBKIT_WEB_VIEW_BASE(widget);
+@@ -1094,6 +1115,8 @@
+ 
+ static void webkitWebViewBaseUnmap(GtkWidget* widget)
+ {
++    if (auto& store = WEBKIT_WEB_VIEW_BASE(widget)->priv->acceleratedBackingStore)
++        store->willHide();
+     GTK_WIDGET_CLASS(webkit_web_view_base_parent_class)->unmap(widget);
+ 
+     webkitWebViewBaseUpdateVisibility(WEBKIT_WEB_VIEW_BASE(widget));
+@@ -1642,6 +1665,14 @@
  }
  #endif // ENABLE(CONTEXT_MENUS)
  
@@ -904,7 +2520,7 @@
  static gboolean webkitWebViewBaseMotionNotifyEvent(GtkWidget* widget, GdkEventMotion* event)
  {
      WebKitWebViewBase* webViewBase = WEBKIT_WEB_VIEW_BASE(widget);
-@@ -1652,7 +1660,7 @@
+@@ -1652,7 +1683,7 @@
          return widgetClass->motion_notify_event ? widgetClass->motion_notify_event(widget, event) : GDK_EVENT_PROPAGATE;
      }
  
@@ -913,7 +2529,7 @@
          return GTK_WIDGET_CLASS(webkit_web_view_base_parent_class)->motion_notify_event(widget, event);
  
      if (priv->pointerLockManager) {
-@@ -1683,6 +1691,10 @@
+@@ -1683,6 +1714,10 @@
          return GDK_EVENT_PROPAGATE;
  #endif
  
@@ -924,7 +2540,7 @@
      // In the case of crossing events, it's very important the actual coordinates the WebProcess receives, because once the mouse leaves
      // the web view, the WebProcess won't receive more events until the mouse enters again in the web view. So, if the coordinates of the leave
      // event are not accurate, the WebProcess might not know the mouse left the view. This can happen because of double to integer conversion,
-@@ -1871,6 +1883,7 @@
+@@ -1871,6 +1906,7 @@
      if (priv->dialog)
          return GDK_EVENT_STOP;
  
@@ -932,7 +2548,7 @@
      GdkEvent* touchEvent = reinterpret_cast<GdkEvent*>(event);
      uint32_t sequence = GPOINTER_TO_UINT(gdk_event_get_event_sequence(touchEvent));
  
-@@ -2208,11 +2221,41 @@
+@@ -2208,11 +2244,41 @@
      webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Release, button, buttons, x, y, modifiers, nPress, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
  }
  
@@ -974,7 +2590,7 @@
  
      auto* sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
      auto* event = gtk_gesture_get_last_event(gesture, sequence);
-@@ -2223,6 +2266,9 @@
+@@ -2223,6 +2289,9 @@
  static void webkitWebViewBaseTouchDragUpdate(WebKitWebViewBase* webViewBase, double offsetX, double offsetY, GtkGesture* gesture)
  {
      WebKitWebViewBasePrivate* priv = webViewBase->priv;
@@ -984,7 +2600,7 @@
      if (priv->pageGrabbedTouch)
          return;
  
-@@ -2243,8 +2289,11 @@
+@@ -2243,8 +2312,11 @@
              // Drag after long press forwards emulated mouse events (for e.g. text selection)
              webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Motion, 0, 0, x, y, modifiers, 1, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
              webkitWebViewBaseSynthesizeMouseEvent(webViewBase, MouseEventType::Press, GDK_BUTTON_PRIMARY, 0, x, y, modifiers, 0, mousePointerEventType(), PlatformMouseEvent::IsTouch::Yes);
@@ -997,7 +2613,7 @@
      }
  
      if (priv->isLongPressed)
-@@ -2283,6 +2332,7 @@
+@@ -2283,6 +2355,7 @@
  
  static void webkitWebViewBaseTouchDragCancel(WebKitWebViewBase* webViewBase, GdkEventSequence*, GtkGesture*)
  {
@@ -1005,7 +2621,7 @@
      if (auto* controller = webkitWebViewBaseViewGestureController(webViewBase))
          controller->cancelSwipe();
  }
-@@ -2290,9 +2340,16 @@
+@@ -2290,9 +2363,16 @@
  static void webkitWebViewBaseTouchSwipe(WebKitWebViewBase* webViewBase, gdouble velocityX, gdouble velocityY, GtkGesture* gesture)
  {
      WebKitWebViewBasePrivate* priv = webViewBase->priv;
@@ -1023,3 +2639,15 @@
      double x, y;
      if (gtk_gesture_get_point(gesture, gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture)), &x, &y)) {
          auto* sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -4053,7 +4053,8 @@
+ 
+ void WebPageProxy::handleNativeWheelEvent(const NativeWebWheelEvent& nativeWheelEvent)
+ {
+-    if (!hasRunningProcess())
++    // A process that is still being launched counts as running, but sending to it without a connection aborts.
++    if (!hasRunningProcess() || !m_legacyMainFrameProcess->hasConnection())
+         return;
+ 
+     closeOverlayedViews();

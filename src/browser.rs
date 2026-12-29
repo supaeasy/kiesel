@@ -57,6 +57,7 @@ pub struct Browser {
     view: RefCell<Option<WebView>>,
     /// Die Ansicht ist nur vorgewärmt, der Tab noch nicht geladen.
     warm: Cell<bool>,
+    covered: Cell<bool>,
     tabs: RefCell<Vec<Tab>>,
     cur: Cell<usize>,
 }
@@ -147,7 +148,7 @@ impl Browser {
 
         let b = Rc::new(Browser {
             root, bar, entry, back, forward, reload, count, progress, stack, list, holder, ctx, field: RefCell::new(None),
-            view: RefCell::new(None), warm: Cell::new(false), tabs: RefCell::new(tabs), cur: Cell::new(0),
+            view: RefCell::new(None), warm: Cell::new(false), covered: Cell::new(false), tabs: RefCell::new(tabs), cur: Cell::new(0),
         });
         b.back.connect_clicked(glib::clone!(@weak b => move |_| b.with(|v| v.go_back())));
         b.forward.connect_clicked(glib::clone!(@weak b => move |_| b.with(|v| v.go_forward())));
@@ -200,6 +201,12 @@ impl Browser {
     }
 
     pub fn on_field(&self, f: impl Fn(&str) + 'static) { *self.field.borrow_mut() = Some(Box::new(f)); }
+
+    /// Liegt etwas über der Seite? Sonst geht ihr Bild am Fenster vorbei direkt an den Fenstermanager und läge darüber (webkit/).
+    pub fn covered(&self, covered: bool) {
+        if self.covered.replace(covered) == covered { return; }
+        self.with(|v| { mark(v, covered); v.queue_draw(); });
+    }
 
     /// Unten Platz lassen, solange die Tastatur dort liegt.
     pub fn cover(&self, height: i32) {
@@ -326,6 +333,7 @@ impl Browser {
 
     fn make_view(self: &Rc<Self>) -> WebView {
         let v = WebView::with_context(&self.ctx);
+        mark(&v, self.covered.get());
         if let Some(s) = WebViewExt::settings(&v) {
             // Ohne Grafikchip malt WebKit bei jedem Schritt die ganze Seite neu (4 statt 40 Bilder je Sekunde). KIESEL_GPU=0 schaltet ihn ab.
             let gpu = !std::env::var("KIESEL_GPU").is_ok_and(|g| g == "0");
@@ -435,6 +443,11 @@ impl Browser {
         self.stack.set_visible_child_name("tabs");
         self.count.set_label(&self.tabs.borrow().len().to_string());
     }
+}
+
+fn mark(v: &WebView, covered: bool) {
+    // Sicher: Der Schlüssel gehört nur uns und trägt immer denselben Typ. WebKit fragt nur, ob es ihn gibt.
+    unsafe { if covered { v.set_data("kiesel-covered", true) } else { v.steal_data::<bool>("kiesel-covered"); } }
 }
 
 /// Tastendruck samt Loslassen wie von einer echten Tastatur.

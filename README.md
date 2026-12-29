@@ -65,7 +65,8 @@ Der erste SSH-Zugriff auf iOS 8.4.1 dauert rund zwei Minuten (Schlüssel entsteh
 - 512 MB RAM: nur der sichtbare Tab lebt, grosse Seiten können abbrechen. `ipad/autostart` lagert in gepackten Arbeitsspeicher aus (zram).
   Die Module in `ipad/zram/` passen nur zum Kernel aus `ipad/nand/`; bei einem neuen Kernel `ipad/zram/bau.sh` laufen lassen. Ohne sie läuft alles, aber grosse Seiten stocken.
   Ist die Auslagerung zu drei Vierteln voll, beendet Kiesel die Seite („Diese Seite war zu gross“), statt das iPad hängen zu lassen.
-- Eigenes WebKit für diesen Prozessor (`webkit/LIESMICH.md`): scrollt mit 37 statt 1 bis 5 Bildern je Sekunde. Es liegt nicht im Repo (70 MB, `ipad/webkit/`). Ohne es läuft Alpines WebKit.
+- Eigenes WebKit für diesen Prozessor (`webkit/LIESMICH.md`): scrollt einfache Seiten mit 60 Bildern je Sekunde, viele Cover mit knapp 60 (Alpines: 1 bis 5). Es liegt nicht im Repo (70 MB, `ipad/webkit/`). Ohne es läuft Alpines WebKit.
+- `ipad/zram/kiesel-zeile.ko` berichtigt den Grafiktreiber im laufenden Kernel: Er las den Zeilenzähler des Displays an der falschen Stelle und wartete bei jedem Bild zu lange. Neuere Cascadia-Kernel haben den Fehler nicht mehr; das Modul lädt nur in genau dem Kernel, für den es gebaut ist.
 - Runde Ecken: `ipad/rund.py` ändert drei Zahlen in WebKits Bibliothek, sonst malt der Grafiktreiber solche Flächen grau. Nach `apk upgrade` `install.sh` wiederholen.
 - Der Browser läuft als root und ohne Sandbox. Kein E-Banking und keine wichtigen Konten auf diesem Gerät.
 - Kein Netflix oder anderes DRM, keine Downloads, keine Lesezeichen.

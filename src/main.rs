@@ -403,6 +403,10 @@ fn main() {
             _ => web.input(&i),
         }
     }));
+    let above: Rc<Vec<gtk::Widget>> = Rc::new(overlay.children().into_iter().filter(|w| w != main.upcast_ref::<gtk::Widget>()).collect());
+    for w in above.iter() {
+        w.connect_visible_notify(glib::clone!(@strong web, @weak above => move |_| web.covered(above.iter().any(|w| w.is_visible()))));
+    }
     keyboard.on_settled(glib::clone!(@weak win, @strong web => move |h| {
         // Die Felder von Kiesel selbst liegen oben, nur Webseiten müssen ausweichen.
         let page = win.focused_widget().is_some_and(|w| !w.is::<gtk::Entry>());
