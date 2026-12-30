@@ -59,8 +59,9 @@ struct Eight { base: u32, idx: [u8; 8] }
 
 /// Grösse des Films im Display, Seitenverhältnis `num/den` je Bildpunkt eingerechnet.
 pub fn fit(w: usize, h: usize, par: (usize, usize), dw: usize, dh: usize) -> (usize, usize) {
-    let (aw, ah) = (w * par.0.max(1), h * par.1.max(1));
-    if aw * dh >= ah * dw { (dw, (dw * ah / aw).clamp(1, dh)) } else { ((dh * aw / ah).clamp(1, dw), dh) }
+    // In 64 bit: `par` kann sechsstellig sein, und das iPad rechnet `usize` mit 32.
+    let (aw, ah, sw, sh) = (w as u64 * par.0.max(1) as u64, h as u64 * par.1.max(1) as u64, dw as u64, dh as u64);
+    if aw * sh >= ah * sw { (dw, ((sw * ah / aw) as usize).clamp(1, dh)) } else { (((sh * aw / ah) as usize).clamp(1, dw), dh) }
 }
 
 impl Painter {
@@ -319,6 +320,7 @@ mod tests {
         assert_eq!(fit(1920, 816, (1, 1), 1024, 768), (1024, 435));
         assert_eq!(fit(640, 480, (1, 1), 768, 1024), (768, 576));
         assert_eq!(fit(720, 576, (64, 45), 1024, 768), (1024, 576));
+        assert_eq!(fit(1024, 552, (33051, 33152), 1024, 768), (1024, 553)); // 1916x1036, läuft in 32 bit über
     }
 
     #[test]

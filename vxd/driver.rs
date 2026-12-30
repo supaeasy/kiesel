@@ -146,7 +146,7 @@ fn address(list: &str, id: u32) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-// Aufteilung des ersten Speichers (5 MB). Der Baustein sieht ihn ab VA; Seitenverzeichnis und -tabellen liegen selbst darin.
+// Aufteilung des ersten Speichers (gut 5 MB). Der Baustein sieht ihn ab VA; Seitenverzeichnis und -tabellen liegen selbst darin.
 const VA: u32 = 0x0040_0000;
 const DIR: u32 = 0;
 const FIRMWARE: u32 = 0x2000;
@@ -165,7 +165,7 @@ const VLC_TABLE: u32 = 0x22_1000;
 const BITS: u32 = 0x22_2000;
 const BITS_LEN: u32 = 0x1a_e000;
 const SMALL: u32 = 0x3d_0000; // das verkleinerte Bild
-const SYSTEM: u32 = 0x50_0000;
+const SYSTEM: u32 = 0x51_0000;
 
 /// Die Bildspeicher: jeder ein NV12-Bild und dahinter seine Bewegungsdaten (128 Byte je Makroblock + 16 KB).
 #[derive(PartialEq, Debug)]
@@ -548,12 +548,13 @@ impl Decoder {
         if raw.len() != FIRMWARE_LEN as usize { return Err(format!("{FIRMWARE_PATH} hat die falsche Länge")); }
         let fw: Vec<u32> = raw.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         let at = Layout::new(sps);
+        let (small, view) = view(sps, most);
+        if small.is_some_and(|s| SMALL + s.line * s.rows() * 3 / 2 > SYSTEM) { return Err(format!("{}so breiter Rand", h264::NEVER)); }
         let frames = (0..at.memories()).map(|_| Memory::new(at.size)).collect::<Res<Vec<_>>>()?;
         let vxd = Vxd::on(Memory::new(SYSTEM)?, frames)?;
         vxd.load(&fw)?;
         let (to, from) = vxd.boot()?;
         vxd.send(to, &hello())?;
-        let (small, view) = view(sps, most);
         Ok(Decoder { vxd, to, from, at, small, view, id: 0 })
     }
 
@@ -625,8 +626,11 @@ fn view(sps: &Sps, most: Option<(u32, u32)>) -> (Option<Small>, [u32; 4]) {
         Some((mw, mh)) if w > mw || h > mh => {
             let (nw, nh) = if w * mh > h * mw { (mw, h * mw / w) } else { (w * mh / h, mh) };
             let (nw, nh) = ((nw & !1).max(16), (nh & !1).max(16));
+            // Auch rechts gibt er den unsichtbaren Rest des letzten Makroblocks mit aus, in Stücken zu 16. Ohne Platz dafür
+            // landet er am Anfang der nächsten Zeile: ein grüner Streifen links, etwa bei 1916 Pixeln Breite.
+            let line = (sps.width * 16 * nw).div_ceil(left + w).next_multiple_of(16).next_multiple_of(64);
             // shortcut: Ein Rand links oder oben bleibt mit im Bild; den haben Filme praktisch nie.
-            (Some(Small { w: nw, h: nh, from: (left + w, top + h), line: nw.next_multiple_of(64) }), [0, 0, nw, nh])
+            (Some(Small { w: nw, h: nh, from: (left + w, top + h), line }), [0, 0, nw, nh])
         }
         _ => (None, [left, top, w, h]),
     }
@@ -676,7 +680,7 @@ mod tests {
         }
         // Bereiche überlappen nicht
         let order = [DIR, DIR + 4096, FIRMWARE, FIRMWARE + FIRMWARE_LEN, TABLES, WORK2, WORK2 + WORK2_LEN, WORK1, WORK1 + WORK1_LEN, REF_CACHE, REF_CACHE + 0x8_0000,
-            LIST, LIST + SLICES * LIST_LEN, PRELOAD, VLC_TABLE, BITS, BITS + BITS_LEN, SMALL, (SMALL + 1024 * (768 + 16) * 3 / 2).next_multiple_of(4096), SYSTEM];
+            LIST, LIST + SLICES * LIST_LEN, PRELOAD, VLC_TABLE, BITS, BITS + BITS_LEN, SMALL, (SMALL + 1088 * (768 + 16) * 3 / 2).next_multiple_of(4096), SYSTEM];
         assert!(order.is_sorted() && order.iter().all(|at| at % 4096 == 0));
     }
 
@@ -699,6 +703,9 @@ mod tests {
         assert_eq!(view(&full, None), (None, [0, 0, 1920, 1080]));
         full.crop = [0, 0, 140, 148]; // 1920x800
         assert_eq!(view(&full, Some((1024, 768))).1, [0, 0, 1024, 426]);
+        assert_eq!(view(&full, Some((1024, 768))).0.unwrap().line, 1024);
+        full.crop = [0, 4, 0, 52]; // 1916x1036
+        assert_eq!(view(&full, Some((1024, 768))).0.unwrap().line, 1088);
         assert_eq!(view(&sps(include_bytes!("bild/krumm.h264")), Some((1024, 768))), (None, [0, 0, 322, 182]));
     }
 

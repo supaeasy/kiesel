@@ -13,6 +13,7 @@ mod sheet;
 mod spring;
 mod system;
 mod turn;
+mod names;
 mod vpn;
 mod wall;
 #[path = "../vxd/driver.rs"]
@@ -234,8 +235,8 @@ impl Panel {
                 if here { b.style_context().add_class("current"); }
                 b.connect_clicked(glib::clone!(@weak p => move |_| {
                     if here { return; }
-                    let (ssid, ask) = (n.ssid.clone(), !n.open && !system::wifi_known(&n.ssid));
-                    glib::idle_add_local_once(move || if ask { p.password(ssid) } else { p.join(ssid, None) });
+                    let (ssid, open) = (n.ssid.clone(), n.open);
+                    glib::idle_add_local_once(move || if open || system::wifi_known(&ssid) { p.join(ssid, None, open) } else { p.password(ssid, "") });
                 }));
                 p.nets.pack_start(&b, false, false, 0);
             }
@@ -243,27 +244,29 @@ impl Panel {
         }));
     }
 
-    fn password(self: &Rc<Self>, ssid: String) {
-        self.say(&format!("Passwort für „{ssid}“"));
+    fn password(self: &Rc<Self>, ssid: String, why: &str) {
+        self.say(&format!("{why}Passwort für „{ssid}“"));
         let e = gtk::Entry::new();
         e.set_visibility(false);
         e.set_input_purpose(gtk::InputPurpose::Password);
         e.connect_activate(glib::clone!(@weak self as p => move |e| {
             let (ssid, pass) = (ssid.clone(), e.text().to_string());
-            if !pass.is_empty() { glib::idle_add_local_once(move || p.join(ssid, Some(pass))); }
+            if !pass.is_empty() { glib::idle_add_local_once(move || p.join(ssid, Some(pass), false)); }
         }));
         self.nets.pack_start(&e, false, false, 0);
         e.show();
         e.grab_focus();
     }
 
-    fn join(self: &Rc<Self>, ssid: String, pass: Option<String>) {
+    fn join(self: &Rc<Self>, ssid: String, pass: Option<String>, open: bool) {
         self.say(&format!("Verbinde mit „{ssid}“ …"));
         glib::MainContext::default().spawn_local(glib::clone!(@strong self as p => async move {
             let mut args = vec!["wifi", "connect", &ssid];
             args.extend(pass.as_deref());
             match system::run(&args).await {
                 Ok(_) => { let _ = system::run(&["wifi", "auto", "on"]).await; p.say(&format!("Verbunden mit „{ssid}“")) }
+                // Ein bekanntes Netz: Vielleicht hat es ein neues Passwort.
+                Err(_) if pass.is_none() && !open && p.open.get() == Open::Wifi => p.password(ssid.clone(), "Verbindung fehlgeschlagen. Hat sich das Passwort geändert?\n"),
                 Err(_) => {
                     // Falsches Passwort nicht merken, sonst wird nie mehr danach gefragt.
                     if pass.is_some() { let _ = system::run(&["wifi", "forget", &ssid]).await; }
@@ -387,13 +390,13 @@ fn main() {
     let panel = Panel::new(tailscale.clone());
     let sheet = sheet::Sheet::new(&overlay, &panel.root);
     *panel.visit.borrow_mut() = Some(Box::new(glib::clone!(@weak sheet, @strong show, @strong web => move |url| { sheet.close(); show("web"); web.open_tab(url); })));
-    tailscale.watch(glib::clone!(@weak tailscale, @strong web, @weak plex => move |_| {
-        glib::MainContext::default().spawn_local(glib::clone!(@strong web => async move {
-            let r = tailscale.route().await;
-            plex.route(r.as_ref().map(|r| r.0));
-            web.route(r);
-        }));
-    }));
+    let route = glib::clone!(@weak tailscale, @strong web, @weak plex => move || {
+        let r = tailscale.route();
+        plex.route(r.as_ref().map(|r| r.0));
+        web.route(r);
+    });
+    // Erst nach dem Wechsel selbst: Wer zuhört, darf den Zustand schon wieder ändern.
+    tailscale.watch(glib::clone!(@strong route => move |_| { glib::idle_add_local_once(route.clone()); }));
     glib::timeout_add_local_once(Duration::from_secs(6), glib::clone!(@strong tailscale => move || tailscale.resume()));
     sheet.drag_from(&status);
     // Zuletzt, damit sie auch über dem Kontrollblatt liegt.
@@ -443,7 +446,8 @@ fn main() {
         glib::Propagation::Stop
     }));
 
-    let tick = move || {
+    let place = Rc::new(std::cell::RefCell::new(None)); // Name und Adressbereich des WLANs
+    let tick = glib::clone!(@weak plex => move || {
         if let Ok(now) = glib::DateTime::now_local() {
             let t = format!("{:02}:{:02}", now.hour(), now.minute());
             time.set_text(&t);
@@ -452,10 +456,17 @@ fn main() {
         }
         bat.set_text(&system::battery().map_or(String::new(), |(p, c)| format!("{}{p} %", if c { "⚡ " } else { "" })));
         let vpn = if matches!(tailscale.state(), vpn::State::On { .. }) { "  ·  Tailscale" } else { "" };
-        glib::MainContext::default().spawn_local(glib::clone!(@weak net => async move {
-            net.set_text(&(system::wifi_ssid().await.unwrap_or_else(|| "Kein WLAN".into()) + vpn));
+        glib::MainContext::default().spawn_local(glib::clone!(@weak net, @weak plex, @strong place, @strong route => async move {
+            let ssid = system::wifi_ssid().await;
+            net.set_text(&(ssid.clone().unwrap_or_else(|| "Kein WLAN".into()) + vpn));
+            // Anderes Netz? Kurz ohne WLAN zu sein ändert nichts.
+            let Some(now) = ssid.zip(system::wifi_subnet()) else { return };
+            let old = place.replace(Some(now.clone()));
+            if old.as_ref() == Some(&now) { return; }
+            route();
+            if old.is_some() { plex.moved(); }
         }));
-    };
+    });
     tick();
     glib::timeout_add_local(Duration::from_secs(10), move || { tick(); glib::ControlFlow::Continue });
 

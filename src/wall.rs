@@ -103,7 +103,7 @@ pub enum Back { Begin, Commit, Cancel }
 
 pub struct Wall { pub area: gtk::DrawingArea, state: RefCell<State>, tap: Box<dyn Fn(Vec<Item>, usize)>, back: RefCell<Option<Box<dyn Fn(Back)>>> }
 
-fn rounded(c: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+pub fn rounded(c: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     use std::f64::consts::{FRAC_PI_2, PI};
     c.new_path();
     c.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
@@ -449,6 +449,7 @@ impl Wall {
         {
             let mut s = self.state.borrow_mut();
             let n = s.letters.len();
+            if n == 0 { return; } // ein zweiter Finger hat inzwischen die Ebene gewechselt
             let step = (s.size.1 / n as f64).min(34.0);
             let k = ((y - (s.size.1 - step * n as f64) / 2.0) / step).floor().clamp(0.0, n as f64 - 1.0) as usize;
             let first = s.letters[k].1;

@@ -21,7 +21,5 @@ export RUSTFLAGS="-C target-feature=-crt-static,+neon -C target-cpu=cortex-a9 -C
 $CARGO_HOME/bin/cargo build --release --target $T
 cp $CARGO_TARGET_DIR/$T/release/kiesel ipad/kiesel
 # Tasten: Cascadias Quelltext, die fertige Freigabe ist zu alt.
-for p in p105-keys; do
-    clang --target=armv7-alpine-linux-musleabihf --sysroot=$S -mcpu=cortex-a9 -O2 -Wall -fuse-ld=lld -B$G -L$G -s -o ipad/$p ipad/$p.c
-done
+clang --target=armv7-alpine-linux-musleabihf --sysroot=$S -mcpu=cortex-a9 -O2 -Wall -fuse-ld=lld -B$G -L$G -s -o ipad/p105-keys ipad/p105-keys.c
 ls -l ipad/kiesel; llvm-readelf -A ipad/kiesel 2>/dev/null | grep -E -A1 'CPU_arch$|SIMD' || true

@@ -9,6 +9,7 @@ L=/etc/xdg/labwc
 
 if [ "${1-}" = zurueck ]; then
     for f in rc.xml autostart environment; do [ ! -e $L/$f.cascadia ] || mv $L/$f.cascadia $L/$f; done
+    chmod a+x /usr/local/bin/kbd-toggle 2>/dev/null || true # Cascadias Desktop hat nur diese Tastatur
 else
     frei=$(( $(stat -f -c '%a * %S / 1048576' /) ))
     [ "$frei" -ge 700 ] || { echo "Nur $frei MB frei, 700 MB sind nötig. Nichts geändert." >&2; exit 1; }
@@ -49,6 +50,9 @@ else
         killall p105-keys 2>/dev/null || true
         setsid /sbin/p105-keys >/tmp/p105-keys.log 2>&1 </dev/null &
     fi
+    # Hochwischen am unteren Rand holte sonst Cascadias Tastatur, Kiesel hat eine eigene. An p105-keys selbst hilft keine Änderung,
+    # das Startabbild stellt es bei jedem Start wieder her.
+    chmod a-x /usr/local/bin/kbd-toggle 2>/dev/null || true
     for f in rc.xml autostart environment; do
         [ -e $L/$f.cascadia ] || cp $L/$f $L/$f.cascadia
         cp $f $L/$f

@@ -1,6 +1,6 @@
 //! Plex-Schnittstelle: Anmeldung per Code, Server finden, Bibliothek, Abspiel-Adressen.
 
-use gtk::{gio, glib};
+use gtk::{gio, glib::{self, translate::IntoGlib}};
 use serde_json::Value;
 use soup::prelude::*;
 
@@ -134,8 +134,8 @@ impl Plex {
         })?;
         match msg.status() {
             soup::Status::Unauthorized => Err("Anmeldung abgelaufen".into()),
-            s if (200..300).contains(&(s.into_glib_code())) => Ok(body),
-            s => Err(format!("Plex antwortet mit Fehler {}", s.into_glib_code())),
+            s if (200..300).contains(&s.into_glib()) => Ok(body),
+            s => Err(format!("Plex antwortet mit Fehler {}", s.into_glib())),
         }
     }
 
@@ -143,25 +143,27 @@ impl Plex {
         serde_json::from_slice(&self.bytes(method, url, token).await?).map_err(|_| "Unerwartete Antwort von Plex".into())
     }
 
-    fn tv(path: &str) -> String {
+    /// Anfrage an plex.tv. Immer direkt: Der Weg zum letzten Server kann ein Tunnel sein, den es nicht mehr gibt.
+    async fn tv(&self, method: &str, path: &str, token: &str) -> Result<Value, String> {
         // Nur für Tests umleitbar.
-        format!("{}{path}", std::env::var("KIESEL_PLEX_TV").unwrap_or_else(|_| "https://plex.tv".into()))
+        let base = std::env::var("KIESEL_PLEX_TV").unwrap_or_else(|_| "https://plex.tv".into());
+        self.through(None).json(method, &format!("{base}{path}"), token).await
     }
 
     /// (Id, Code zum Eintippen auf plex.tv/link)
     pub async fn pin(&self) -> Result<(String, String), String> {
-        let v = self.json("POST", &Self::tv("/api/v2/pins"), "").await?;
+        let v = self.tv("POST", "/api/v2/pins", "").await?;
         Ok((text(&v, "id"), text(&v, "code")))
     }
 
     pub async fn pin_token(&self, id: &str) -> Result<Option<String>, String> {
-        let v = self.json("GET", &Self::tv(&format!("/api/v2/pins/{id}")), "").await?;
+        let v = self.tv("GET", &format!("/api/v2/pins/{id}"), "").await?;
         Ok(Some(text(&v, "authToken")).filter(|t| !t.is_empty()))
     }
 
     /// Ersten erreichbaren Server wählen. Direkt hat Vorrang, `vpn` hilft unterwegs.
     pub async fn connect(&mut self, account: &str, vpn: Option<&'static str>) -> Result<(), String> {
-        let v = self.json("GET", &Self::tv("/api/v2/resources?includeHttps=1&includeRelay=1"), account).await?;
+        let v = self.tv("GET", "/api/v2/resources?includeHttps=1&includeRelay=1", account).await?;
         let servers = parse_servers(&v);
         if servers.is_empty() { return Err("Kein Plex-Server in deinem Konto gefunden".into()); }
         for proxy in [None, vpn] {
@@ -215,11 +217,6 @@ impl Plex {
     }
 }
 
-trait Code { fn into_glib_code(self) -> i32; }
-impl Code for soup::Status {
-    fn into_glib_code(self) -> i32 { use glib::translate::IntoGlib; self.into_glib() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +245,27 @@ mod tests {
             m[k] = v.into();
             assert!(!film(json!([m]), true).1, "{v}");
         }
+    }
+
+    /// Zuletzt über Tailscale verbunden, der Tunnel ist inzwischen weg: Die Suche muss trotzdem gehen.
+    #[test]
+    fn connects_after_tunnel_is_gone() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::env::set_var("KIESEL_PLEX_TV", &base);
+        let body = json!([{"name": "NAS", "provides": "server", "accessToken": "t", "connections": [{"uri": base, "local": true}]}]).to_string();
+        std::thread::spawn(move || for s in l.incoming() {
+            let mut s = s.unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+        let c = glib::MainContext::new();
+        let found = c.with_thread_default(|| c.block_on(async {
+            let mut p = Plex::new("test".into()).through(Some("socks5://127.0.0.1:1"));
+            p.connect("konto", None).await.map(|_| (p.base, p.proxy))
+        })).unwrap();
+        assert_eq!(found, Ok((base, None)));
     }
 
     #[test]

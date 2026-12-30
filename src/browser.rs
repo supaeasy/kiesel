@@ -5,7 +5,7 @@ use gtk::{glib, prelude::*};
 use std::{cell::{Cell, RefCell}, rc::Rc};
 use webkit2gtk::{
     BackForwardListExt, CacheModel, CookieManagerExt, HardwareAccelerationPolicy, LoadEvent,
-    InputMethodContextExt, MemoryPressureSettings, NavigationPolicyDecision, NetworkProxyMode, NetworkProxySettings, NavigationPolicyDecisionExt,
+    MemoryPressureSettings, NavigationPolicyDecision, NetworkProxyMode, NetworkProxySettings, NavigationPolicyDecisionExt,
     PolicyDecisionExt, PolicyDecisionType, SettingsExt, URIRequestExt, UserContentInjectedFrames, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext, WebContextExt, WebView,
     WebViewExt, WebViewSessionState, WebsiteDataManager, WebsiteDataManagerExt,
 };
@@ -60,6 +60,8 @@ pub struct Browser {
     covered: Cell<bool>,
     tabs: RefCell<Vec<Tab>>,
     cur: Cell<usize>,
+    /// Ein neuer Titel wird gleich gespeichert.
+    titled: Cell<bool>,
 }
 
 const START: &str = "https://duckduckgo.com/";
@@ -148,19 +150,20 @@ impl Browser {
 
         let b = Rc::new(Browser {
             root, bar, entry, back, forward, reload, count, progress, stack, list, holder, ctx, field: RefCell::new(None),
-            view: RefCell::new(None), warm: Cell::new(false), covered: Cell::new(false), tabs: RefCell::new(tabs), cur: Cell::new(0),
+            view: RefCell::new(None), warm: Cell::new(false), covered: Cell::new(false), tabs: RefCell::new(tabs), cur: Cell::new(0), titled: Cell::new(false),
         });
         b.back.connect_clicked(glib::clone!(@weak b => move |_| b.with(|v| v.go_back())));
         b.forward.connect_clicked(glib::clone!(@weak b => move |_| b.with(|v| v.go_forward())));
         b.reload.connect_clicked(glib::clone!(@weak b => move |_| b.with(|v| if v.is_loading() { v.stop_loading() } else { v.reload() })));
         plus.connect_clicked(glib::clone!(@weak b => move |_| { b.open_tab(START); b.entry.grab_focus(); }));
         b.count.connect_clicked(glib::clone!(@weak b => move |_| {
-            if b.stack.visible_child_name().as_deref() == Some("tabs") { b.stack.set_visible_child_name("view") }
+            if b.stack.visible_child_name().as_deref() == Some("tabs") { b.stack.set_visible_child_name("view"); b.wake() }
             else { if let Some(w) = b.root.toplevel().and_then(|w| w.downcast::<gtk::Window>().ok()) { w.set_focus(None::<&gtk::Widget>); } b.show_tabs() }
         }));
         b.entry.connect_activate(glib::clone!(@weak b => move |e| {
             let url = to_url(&e.text());
             b.stack.set_visible_child_name("view");
+            b.wake(); // der Tab kann eben geschlossen worden sein
             b.with(|v| { v.load_uri(&url); v.grab_focus(); });
         }));
         b.entry.set_alignment(0.5);
@@ -296,6 +299,7 @@ impl Browser {
         let last = self.tabs.borrow().len() - 1;
         self.cur.set(if i < cur { cur - 1 } else { cur.min(last) });
         self.save();
+        self.sync();
         self.show_tabs();
     }
 
@@ -367,7 +371,8 @@ impl Browser {
         v.connect_title_notify(glib::clone!(@weak self as b => move |v| {
             let Some(title) = v.title().filter(|t| !t.is_empty() && !b.warm.get()) else { return };
             if let Some(t) = b.tabs.borrow_mut().get_mut(b.cur.get()) { t.title = title.to_string(); };
-            b.save();
+            // Manche Seiten lassen den Titel blinken: höchstens alle fünf Sekunden auf die Platte.
+            if !b.titled.replace(true) { glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || { b.titled.set(false); b.save(); }); }
         }));
         v.connect_uri_notify(glib::clone!(@weak self as b => move |_| b.sync()));
         v.connect_estimated_load_progress_notify(glib::clone!(@weak self as b => move |v| b.progress.set_fraction(v.estimated_load_progress())));

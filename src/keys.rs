@@ -1,6 +1,6 @@
 //! Deutsche Bildschirmtastatur. Liegt über dem Inhalt, statt ihn neu anzuordnen, und reagiert beim Berühren.
 
-use crate::spring::Spring;
+use crate::{spring::Spring, wall::rounded};
 use gtk::{cairo, gdk, glib, pango, prelude::*};
 use std::{cell::{Cell, RefCell}, rc::Rc, time::{Duration, Instant}};
 
@@ -90,16 +90,6 @@ pub struct Keyboard {
     press: Cell<u32>, // jede Berührung macht ältere Wecker ungültig
     send: Box<dyn Fn(Input)>,
     settled: RefCell<Option<Box<dyn Fn(i32)>>>,
-}
-
-fn rounded(c: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    use std::f64::consts::{FRAC_PI_2, PI};
-    c.new_path();
-    c.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
-    c.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
-    c.arc(x + r, y + h - r, r, FRAC_PI_2, PI);
-    c.arc(x + r, y + r, r, PI, PI + FRAC_PI_2);
-    c.close_path();
 }
 
 impl Keyboard {

@@ -10,5 +10,6 @@ __pycache__/
 *.tar
 *.tar.zst
 *.tgz
-# 70 MB, wird gebaut (webkit/)
+# wird gebaut: 70 MB (webkit/) und das Prüfprogramm (vxd/bau.sh)
 ipad/webkit/
+vxd/vxd

@@ -46,6 +46,7 @@ Kaputte Filme: Bei CAVLC meldet die Firmware den Fehler (ffmpeg auch), bei CABAC
 ## Einzelheiten
 - **Abholen:** Der Speicher ist ungepuffert eingeblendet. Wort für Wort dauerte ein 1080p-Bild rund 140 ms, mit 64 Byte je Zugriff (NEON) 13 ms.
 - **Verkleinern:** Der Baustein gibt beim Dekodieren gleich ein zweites, kleineres Bild aus (Register 0x1028, 0x1050, 0x1060, 0x103c und dieselben Schalter im letzten Wort des Listenkopfs). 1080p auf 1024x576: 18,7 ms, Abholen 3,9 ms, gegenüber ffmpegs Verkleinerung 46,8 dB. Hinter der Helligkeit braucht es 16 Zeilen Luft.
+- Breiten, die kein Vielfaches von 16 sind (1916): Die verkleinerte Ausgabe enthält rechts auch den unsichtbaren Rest des letzten Makroblocks, in Stücken zu 16 Pixeln. Die Zeile braucht dafür Platz, sonst steht er links in der nächsten (30.12.2026).
 - 1080p: je Referenzbild genau 4 MB (NV12 + Bewegungsdaten), dazu eins für das entstehende und 5 MB Arbeitsspeicher. Vier Referenzen brauchen 25 MB, frei sind 35 bis 45 MB. Fertige Bilder warten im normalen RAM. Der Film mit zehn Referenzen in 1920x816 lief.
 - Mehrere Slices: je Slice eine Liste und eine Nachricht, melden darf sich die Firmware erst nach der letzten (0x4004 statt 0x2000).
 - Matrizen erwartet der Baustein zeilenweise, im Strom stehen sie im Zickzack.

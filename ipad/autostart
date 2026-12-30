@@ -13,4 +13,5 @@ Z=/usr/local/lib/kiesel
 W=/usr/local/lib/kiesel/webkit
 [ ! -e $W/libwebkit2gtk-4.1.so.0 ] || LD_LIBRARY_PATH=$W ldd /usr/local/bin/kiesel 2>&1 | grep -q '^Error' || export LD_LIBRARY_PATH=$W
 # Drehen und Bildschirmtastatur bringt Kiesel selbst mit.
-while kill -0 "$LABWC_PID" 2>/dev/null; do kiesel >/tmp/kiesel.log 2>&1; sleep 1; done &
+# Das Protokoll des vorigen Laufs bleibt als kiesel.alt liegen, sonst wäre nach einem Absturz die Ursache weg.
+while kill -0 "$LABWC_PID" 2>/dev/null; do mv -f /tmp/kiesel.log /tmp/kiesel.alt 2>/dev/null; kiesel >/tmp/kiesel.log 2>&1; sleep 1; done &

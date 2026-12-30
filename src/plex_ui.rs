@@ -10,7 +10,7 @@ const MORE: usize = 400;
 
 /// Eine geöffnete Ebene. Beim Zurückgehen steht sie sofort wieder da.
 #[derive(Default, Clone)]
-struct Level { title: String, path: String, sections: Vec<Section>, y: f64 }
+struct Level { title: String, path: String, sections: Vec<Section>, y: f64, total: usize /* so viele Einträge hat der Server */ }
 
 pub struct PlexUi {
     pub root: gtk::Box,
@@ -85,11 +85,16 @@ impl PlexUi {
                 u.keep();
                 let top = u.levels.borrow_mut().pop();
                 *u.popped.borrow_mut() = top;
+                u.load.set(u.load.get() + 1); // was noch lädt, gehört nicht in die Ebene darunter
                 let l = u.levels.borrow().last().cloned().unwrap_or_default();
                 u.wall.set(l.sections, l.y);
             }
             Back::Commit => { *u.popped.borrow_mut() = None; u.open(); }
-            Back::Cancel => if let Some(l) = u.popped.borrow_mut().take() { u.wall.set(l.sections.clone(), l.y); u.levels.borrow_mut().push(l); },
+            Back::Cancel => {
+                let Some(l) = u.popped.borrow_mut().take() else { return };
+                u.levels.borrow_mut().push(l);
+                u.open();
+            }
         }));
         // Abmelden braucht einen zweiten Tipp innerhalb von vier Sekunden: danach muss man wieder einen Code eintippen.
         u.logout.connect_clicked(glib::clone!(@weak u => move |b| {
@@ -142,9 +147,11 @@ impl PlexUi {
         b.show();
     }
 
-    /// Der Server antwortet nicht: Gemerktes bleibt stehen, aber man soll es wissen.
+    /// Der Server antwortet nicht: Gemerktes bleibt stehen, aber man soll es wissen. Der nächste Versuch sucht ihn neu,
+    /// vielleicht ist das iPad inzwischen in einem anderen Netz.
     fn missing(self: &Rc<Self>, level: &Level, why: &str) {
-        if level.sections.is_empty() { self.retry(why) } else { self.head.set_text(&format!("{}  ·  Server nicht erreichbar", level.title)) }
+        self.ready.set(false);
+        if self.wall.sections().is_empty() { self.retry(why) } else { self.head.set_text(&format!("{}  ·  Server nicht erreichbar", level.title)) }
     }
 
     /// Stelle und Inhalt der Ebene merken, die gerade zu sehen ist.
@@ -162,7 +169,11 @@ impl PlexUi {
 
     /// Tailscale kam dazu oder ging weg: den Server neu suchen, auch wenn gerade „nicht erreichbar“ dasteht.
     pub fn route(self: &Rc<Self>, proxy: Option<&'static str>) {
-        if self.vpn.replace(proxy) == proxy { return; }
+        if self.vpn.replace(proxy) != proxy { self.moved(); }
+    }
+
+    /// Das iPad ist in einem anderen Netz: Die Adresse des Servers von vorhin gilt nicht mehr.
+    pub fn moved(self: &Rc<Self>) {
         self.ready.set(false);
         if system::load("plex").is_some_and(|t| !t.is_empty()) { self.show(); }
     }
@@ -203,19 +214,22 @@ impl PlexUi {
                 if let Some(d) = deck.map(|d| d.0).filter(|d| !d.is_empty()) { all.push(section("Weiterschauen", d)); }
                 return u.wall.refresh(all);
             }
-            // Eine schon geladene lange Liste ändert sich kaum: nicht noch einmal holen.
-            if level.sections.first().is_some_and(|s| s.items.len() > FIRST) { return; }
-            let (first, total) = match plex.items(&level.path, 0, FIRST).await {
-                Ok(r) => r,
-                Err(e) => return if u.load.get() == me { u.missing(&level, &e) },
-            };
-            if u.load.get() != me { return; }
-            if first.is_empty() { return u.say("Hier ist nichts."); }
-            let mut have = first.len();
-            u.wall.refresh(vec![section("", first)]);
+            // Eine schon geladene lange Liste ändert sich kaum: nicht noch einmal holen, nur, was ihr noch fehlt.
+            let (mut have, mut total) = (level.sections.first().map_or(0, |s| s.items.len()), level.total);
+            if have <= FIRST {
+                let r = plex.items(&level.path, 0, FIRST).await;
+                if u.load.get() != me { return; }
+                let (first, all) = match r { Ok(r) => r, Err(e) => return u.missing(&level, &e) };
+                if first.is_empty() { return u.say("Hier ist nichts."); }
+                (have, total) = (first.len(), all);
+                if let Some(l) = u.levels.borrow_mut().last_mut() { l.total = all; }
+                u.wall.refresh(vec![section("", first)]);
+            }
             while have < total {
-                let Ok((more, _)) = plex.items(&level.path, have, MORE).await else { return };
-                if u.load.get() != me || more.is_empty() { return; }
+                let r = plex.items(&level.path, have, MORE).await;
+                if u.load.get() != me { return; }
+                let more = match r { Ok(r) => r.0, Err(e) => return u.missing(&level, &e) };
+                if more.is_empty() { return; }
                 have += more.len();
                 u.wall.append(more);
             }

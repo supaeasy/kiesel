@@ -335,6 +335,8 @@ impl Player {
                 eprintln!("Player: {} ({:?})", e.error(), e.debug());
                 // Anhalten: sonst folgen weitere Fehler und verdecken den eigentlichen.
                 let _ = self.bin.set_state(gst::State::Null);
+                // Wer danach weiterspielt, macht dort weiter. Sonst begänne der Film von vorn, und Plex vergässe die Stelle.
+                self.resume.set(self.scale.value() as u64);
                 let why = e.error().to_string();
                 self.fail(if why.starts_with(NEVER) { &why } else { "Wiedergabe nicht möglich" });
             }

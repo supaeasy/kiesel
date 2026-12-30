@@ -10,7 +10,7 @@ Kernel, Treiber und Knöpfe kommen von [Project Cascadia](https://github.com/rzx
 - **Lautstärke, Seitenschalter, Standby** erledigt Cascadia. **Home + Standby** halten: zurück zu iOS.
 - **Vom oberen Rand ziehen**: Helligkeit, WLAN, Tailscale, Drehsperre, Ausschalten.
 - **Tailscale**: antippen, QR-Code mit dem Handy scannen und dort anmelden. Danach verbindet sich das iPad von selbst wieder. Browser und Plex benutzen den Tunnel, von aussen kommt niemand aufs iPad.
-- **Tastatur**: erscheint bei Textfeldern. Taste halten zeigt Varianten, zweimal Umschalt stellt fest, zweimal Leertaste setzt einen Punkt.
+- **Tastatur**: erscheint bei Textfeldern. Taste halten zeigt Varianten, zweimal Umschalt stellt fest, zweimal Leertaste setzt einen Punkt. Cascadias eigene Tastatur, die beim Hochwischen vom unteren Rand kam, ist abgeschaltet (`chmod a-x /usr/local/bin/kbd-toggle`); `install.sh zurueck` schaltet sie wieder ein.
 - **Zurück in Plex**: vom linken Rand wischen oder Pfeil oben links. Rechts am Rand lange Listen nach Buchstaben durchgehen.
 - **Werbefilter**: rund 100 Werbe- und Zählserver sind im Browser gesperrt (`src/block.rs`), das spart Ladezeit.
 - **Plex**: Code auf plex.tv/link eingeben. Kiesel spielt immer die Originaldatei, der Server rechnet nie um.
@@ -71,11 +71,12 @@ Der erste SSH-Zugriff auf iOS 8.4.1 dauert rund zwei Minuten (Schlüssel entsteh
 - Der Browser läuft als root und ohne Sandbox. Kein E-Banking und keine wichtigen Konten auf diesem Gerät.
 - Kein Netflix oder anderes DRM, keine Downloads, keine Lesezeichen.
 - Macht der Grafikchip auf einer Seite Fehler: `KIESEL_GPU=0` vor `kiesel` in `/etc/xdg/labwc/autostart` setzen. WebGL ist aus.
-- Tailscale läuft ohne Kernel-Unterstützung nur für Browser und Plex und schafft rund 27 Mbit/s bei voller Last. Mit echtem Tailscale-Konto noch nicht erprobt, nur mit einem eigenen Testserver (headscale).
+- Tailscale läuft ohne Kernel-Unterstützung nur für Browser und Plex und schafft rund 27 Mbit/s bei voller Last. Namen fragt es bei den DNS-Servern, die im Tailscale-Netz eingetragen sind (nur IPv4, keine geteilten Zonen), ersatzweise beim WLAN (`src/names.rs`).
 
 ## Bauen und testen
 
-In Alpine 3.24 (x86_64): `cargo test`, `sh tests/gui.sh PROGRAMM ORDNER web` (oder `plex`), `sh ipad/build.sh`.
+In Alpine 3.24 (x86_64): `cargo test`, `sh tests/gui.sh PROGRAMM ORDNER web` (oder `plex`, `netz`, `vpn`), `sh ipad/build.sh`, danach `sh tests/arm.sh` (Bildausgabe in 32 bit).
+Nach einem Absturz startet Kiesel neu; das Protokoll davor liegt auf dem iPad in `/tmp/kiesel.alt`, das laufende in `/tmp/kiesel.log`.
 Der Video-Treiber hat ein eigenes Prüfprogramm: `sh vxd/bau.sh`, Einzelheiten in `vxd/NOTIZEN.md`.
 Bauumgebung unter WSL ohne Root-Rechte: `SRC=<dieser Ordner> ipad/alpine.sh "cd /src; sh ipad/build.sh"` (Alpine-Minirootfs nach `~/kiesel-dev/root` entpacken).
 Messen auf dem iPad: Filme `tests/film_ipad.py`, Webseiten `tests/browser_ipad.py`.

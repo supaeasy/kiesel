@@ -82,6 +82,18 @@ pub async fn wifi_ssid() -> Option<String> {
     out.lines().find_map(|l| l.trim().strip_prefix("SSID: ").map(String::from))
 }
 
+/// Adressbereich des WLANs, etwa "192.168.1.0/24".
+pub fn wifi_subnet() -> Option<String> { subnet(&fs::read_to_string("/proc/net/route").ok()?) }
+
+/// Die Zeile von wlan0 ohne Router. Adressen stehen in der Zahlenfolge des Prozessors, also verkehrt herum.
+fn subnet(routes: &str) -> Option<String> {
+    routes.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find_map(|w| {
+        if w.len() < 8 || w[0] != "wlan0" || w[2] != "00000000" { return None; }
+        let (net, mask) = (u32::from_str_radix(w[1], 16).ok()?, u32::from_str_radix(w[7], 16).ok()?);
+        (mask != 0).then(|| format!("{}/{}", std::net::Ipv4Addr::from(net.swap_bytes()), mask.count_ones()))
+    })
+}
+
 /// Ordner für eigene Daten (Tabs, Plex-Anmeldung), nur für den Benutzer lesbar.
 pub fn data_dir() -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -105,6 +117,14 @@ pub fn load(name: &str) -> Option<String> { fs::read_to_string(data_dir().join(n
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subnets() {
+        let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let usb = "usb0\t0000370A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        let wlan = "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t304\t00000000\t0\t0\t0\nwlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(subnet(&[head, usb, wlan].concat()).as_deref(), Some("192.168.1.0/24"));
+        assert_eq!(subnet(&[head, usb].concat()), None);
+    }
     #[test]
     fn scan() {
         let n = parse_scan("  -48 dBm  2437 MHz  WPA2  Mein Netz\n  -80 dBm  5180 MHz  open  Gast\n\
