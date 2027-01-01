@@ -81,7 +81,9 @@ Der Video-Treiber hat ein eigenes Prüfprogramm: `sh vxd/bau.sh`, Einzelheiten i
 Bauumgebung unter WSL ohne Root-Rechte: `SRC=<dieser Ordner> ipad/alpine.sh "cd /src; sh ipad/build.sh"` (Alpine-Minirootfs nach `~/kiesel-dev/root` entpacken).
 Messen auf dem iPad: Filme `tests/film_ipad.py`, Webseiten `tests/browser_ipad.py`.
 
-## Herkunft
+## Lizenz
+
+GPL-2.0 (`LICENSE`). Die übernommenen Teile behalten ihre eigene Lizenz:
 
 - `ipad/p105-keys.c`, `ipad/nand/cascadia*.patch`, `kernel.config`: aus oder für Project Cascadia (GPL-2.0).
 - `ipad/zram/*.ko`: aus Linux 6.12 gebaut (GPL-2.0).
